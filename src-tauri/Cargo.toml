@@ -1,0 +1,27 @@
+[package]
+name = "ekadanta"
+version = "0.1.0"
+description = "Local dictation and meeting transcripts"
+license = "MIT"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow = "1"
+arboard = { version = "3", default-features = false }
+bzip2 = "0.6"
+cpal = "0.18"
+enigo = "0.6"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+sherpa-onnx = "2.0.4"
+tar = "0.4"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-global-shortcut = "2"
+ureq = "3"
+
+[profile.release]
+lto = "thin"
+strip = true

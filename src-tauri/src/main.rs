@@ -1,0 +1,194 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod audio;
+mod dictation;
+mod model;
+mod transcribe;
+
+use dictation::Shortcut;
+use serde::Serialize;
+use std::{path::PathBuf, sync::Mutex, thread};
+use tauri::{
+    image::Image,
+    include_image,
+    menu::{Menu, MenuItem},
+    tray::TrayIconBuilder,
+    AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder,
+};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, ShortcutState};
+use transcribe::Transcriber;
+
+const TRAY: &str = "main";
+const IDLE: Image<'_> = include_image!("icons/tray-idle.png");
+const LISTENING: Image<'_> = include_image!("icons/tray-listening.png");
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "lowercase")]
+enum Status {
+    Downloading(u8),
+    Ready,
+    /// The model could not be installed; the window offers a retry.
+    Failed(String),
+    /// Something went wrong while dictating.
+    Error(String),
+}
+
+struct Shared {
+    model_dir: PathBuf,
+    status: Mutex<Status>,
+}
+
+/// What the rest of the app needs from the interface.
+trait App {
+    fn set_status(&self, status: Status);
+    fn set_listening(&self, listening: bool);
+    fn report_error(&self, error: &anyhow::Error);
+    fn model_ready(&self) -> bool;
+    fn show_window(&self);
+}
+
+impl App for AppHandle {
+    fn set_status(&self, status: Status) {
+        *self.state::<Shared>().status.lock().unwrap() = status.clone();
+        let _ = self.emit("status", status);
+    }
+
+    fn set_listening(&self, listening: bool) {
+        if listening {
+            self.set_status(Status::Ready); // clears an earlier error
+        }
+        if let Some(tray) = self.tray_by_id(TRAY) {
+            // Template icons follow the menu bar colour; the listening icon stays red.
+            let _ = if listening {
+                tray.set_icon(Some(LISTENING))
+            } else {
+                tray.set_icon_templated(Some(IDLE))
+            };
+        }
+    }
+
+    fn report_error(&self, error: &anyhow::Error) {
+        eprintln!("{error:?}");
+        self.set_status(Status::Error(error.to_string()));
+        self.show_window();
+    }
+
+    fn model_ready(&self) -> bool {
+        model::is_installed(&self.state::<Shared>().model_dir)
+    }
+
+    fn show_window(&self) {
+        let app = self.clone();
+        // Building a window from an event handler can deadlock on Windows.
+        thread::spawn(move || {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_focus();
+                return;
+            }
+            let window = WebviewWindowBuilder::new(&app, "main", WebviewUrl::default())
+                .title("Ekadanta")
+                .inner_size(420.0, 300.0)
+                .build();
+            match window {
+                Ok(window) => drop(window.set_focus()),
+                Err(e) => eprintln!("window: {e}"),
+            }
+        });
+    }
+}
+
+fn install_model(app: AppHandle) {
+    thread::spawn(move || {
+        app.set_status(Status::Downloading(0));
+        let mut last = 0;
+        let result = model::install(&app.state::<Shared>().model_dir, |percent| {
+            if percent != last {
+                last = percent;
+                app.set_status(Status::Downloading(percent));
+            }
+        });
+        app.set_status(match result {
+            Ok(()) => Status::Ready,
+            Err(e) => Status::Failed(e.to_string()),
+        });
+    });
+}
+
+#[tauri::command]
+fn status(shared: State<Shared>) -> Status {
+    shared.status.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn retry_install(app: AppHandle) {
+    install_model(app);
+}
+
+fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "macos")]
+    app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+    let handle = app.handle().clone();
+    let model_dir = app.path().app_local_data_dir()?.join("model");
+    let transcriber = Transcriber::new(model_dir.clone());
+    app.manage(Shared {
+        model_dir,
+        status: Mutex::new(Status::Ready),
+    });
+
+    let open = MenuItem::with_id(app, "open", "Open Ekadanta", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    TrayIconBuilder::with_id(TRAY)
+        .icon_templated(IDLE)
+        .tooltip("Ekadanta")
+        .menu(&Menu::with_items(app, &[&open, &quit])?)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open" => app.show_window(),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .build(app)?;
+
+    let events = dictation::start(handle.clone(), transcriber);
+    let shortcut = tauri_plugin_global_shortcut::Shortcut::new(
+        Some(Modifiers::CONTROL | Modifiers::SHIFT),
+        Code::Space,
+    );
+    let registered = app
+        .global_shortcut()
+        .on_shortcut(shortcut, move |_, _, event| {
+            let _ = events.send(match event.state {
+                ShortcutState::Pressed => Shortcut::Pressed,
+                ShortcutState::Released => Shortcut::Released,
+            });
+        });
+    if let Err(e) = registered {
+        handle.report_error(&anyhow::anyhow!(
+            "Another app is already using Ctrl+Shift+Space ({e})"
+        ));
+    }
+
+    if !handle.model_ready() {
+        install_model(handle.clone());
+        handle.show_window();
+    }
+    Ok(())
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .invoke_handler(tauri::generate_handler![status, retry_install])
+        .setup(setup)
+        .build(tauri::generate_context!())
+        .expect("could not start Ekadanta")
+        .run(|_, event| {
+            // Closing the window leaves the app in the tray; Quit passes an exit code.
+            if let RunEvent::ExitRequested {
+                api, code: None, ..
+            } = event
+            {
+                api.prevent_exit();
+            }
+        });
+}
