@@ -942,6 +942,7 @@ dependencies = [
  "bzip2 0.6.1",
  "cpal",
  "enigo",
+ "objc2-app-kit",
  "serde",
  "sha2 0.10.9",
  "sherpa-onnx",

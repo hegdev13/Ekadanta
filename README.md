@@ -2,11 +2,11 @@
 
 Local speech to text for Mac and Windows. Hold a shortcut, speak, and your words appear in the app you're using. Audio stays in memory, is never saved, and never leaves your computer.
 
-**Status:** early. Dictation is being tested on Mac. Windows is untested. Meeting transcripts come next.
+**Status:** early. Dictation is still being tested on Mac. The Windows version builds and passes automated tests, but nobody has tried it on a real PC yet. Meeting transcripts come next.
 
 ## Use it
 
-Hold **Ctrl+Shift+Space**, speak English, then let go.
+Hold **Ctrl+Shift+Space**, speak English, then let go. A small pill shows that Ekadanta is listening. To move it, open Ekadanta from the menu bar or tray and drag the pill to any screen edge.
 
 - The first launch downloads the speech model (111 MB). After that, Ekadanta works offline.
 - On Mac, allow **Microphone** and **Accessibility** when asked. Accessibility is what lets it paste for you.

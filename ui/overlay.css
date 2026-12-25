@@ -1,0 +1,23 @@
+html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; user-select: none; -webkit-user-select: none; }
+#pill {
+  box-sizing: border-box; width: 100%; height: 100%;
+  display: flex; align-items: center; justify-content: center; gap: 4px;
+  border-radius: 20px; border: 1px solid #ffffff2e; background: #1c1a19f0;
+}
+i { --level: .16; width: 4px; height: 24px; border-radius: 2px; background: #ff9a6b; transform: scaleY(var(--level)); transition: transform 90ms linear; }
+span { display: none; color: #fff; font: 13px system-ui, sans-serif; }
+.idle { cursor: grab; }
+.idle:active { cursor: grabbing; }
+.idle i, .transcribing i { background: #ffffffb0; }
+.transcribing i { animation: wave 900ms ease-in-out infinite; }
+.nospeech i { display: none; }
+.nospeech span { display: block; }
+@keyframes wave { 50% { transform: scaleY(.45); } }
+@keyframes wave-x { 50% { transform: scaleX(.45); } }
+@media (orientation: portrait) {
+  #pill { flex-direction: column; }
+  i { width: 24px; height: 4px; transform: scaleX(var(--level)); }
+  .transcribing i { animation-name: wave-x; }
+  span { writing-mode: vertical-rl; }
+}
+@media (prefers-reduced-motion: reduce) { .transcribing i { animation: none; } }

@@ -26,6 +26,32 @@ pub struct Audio {
     pub sample_rate: i32,
 }
 
+impl Audio {
+    /// Length and average loudness of each second, for the log.
+    pub fn describe(&self) -> String {
+        let levels: Vec<String> = self
+            .samples
+            .chunks(self.sample_rate as usize)
+            .map(|second| {
+                let power = second.iter().map(|s| s * s).sum::<f32>() / second.len() as f32;
+                format!("{:.0}", 10.0 * power.log10())
+            })
+            .collect();
+        format!(
+            "{:.1}s at {} Hz, dB per second [{}]",
+            self.samples.len() as f32 / self.sample_rate as f32,
+            self.sample_rate,
+            levels.join(" ")
+        )
+    }
+
+    /// True when there is no sound at all, not even noise. That means the
+    /// system is withholding the microphone, not that the room is quiet.
+    pub fn is_blocked(&self) -> bool {
+        self.samples.iter().all(|s| *s == 0.0)
+    }
+}
+
 enum Job {
     Preload,
     Transcribe(Audio, Sender<Result<String>>),
@@ -179,7 +205,7 @@ mod tests {
     use std::{process::Command, time::Instant};
 
     /// Speaks `text` with the system voice and returns the audio.
-    fn speak(name: &str, text: &str) -> Audio {
+    fn speak(name: &str, rate: u32, text: &str) -> Audio {
         let path = std::env::temp_dir().join(format!("ekadanta-{}-{name}.wav", std::process::id()));
         let file = path.to_str().unwrap();
         #[cfg(target_os = "macos")]
@@ -189,7 +215,7 @@ mod tests {
                 "Samantha",
                 "-o",
                 file,
-                "--data-format=LEI16@16000",
+                &format!("--data-format=LEI16@{rate}"),
                 text,
             ])
             .status();
@@ -233,6 +259,7 @@ mod tests {
 
         let short = run(speak(
             "short",
+            16_000,
             "The quarterly budget review is on Thursday. Please send the signed contract to the finance team.",
         ));
         for word in ["quarterly", "budget", "thursday", "contract", "finance"] {
@@ -241,9 +268,24 @@ mod tests {
 
         let paragraph = "Today we need to decide the launch date, review the hiring plan, and agree \
                          on who will talk to the customers. The database migration finished last night. ";
-        let long = run(speak("long", &paragraph.repeat(4)));
+        let long = run(speak("long", 16_000, &paragraph.repeat(4)));
         for word in ["launch", "hiring", "customers", "migration"] {
             assert_eq!(long.matches(word).count(), 4, "{word:?} in {long:?}");
+        }
+
+        // Real microphones rarely record at the model's own 16 kHz.
+        for rate in [24_000, 44_100, 48_000] {
+            let text = run(speak(
+                "rate",
+                rate,
+                "Please send the contract to the finance team.",
+            ));
+            for word in ["send", "contract", "finance"] {
+                assert!(
+                    text.contains(word),
+                    "missing {word:?} at {rate} Hz in {text:?}"
+                );
+            }
         }
 
         let silence = vec![0.0; 48_000 * 2];

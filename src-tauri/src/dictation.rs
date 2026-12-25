@@ -1,15 +1,29 @@
 //! Hold the shortcut, speak, release: the text is pasted into the active app.
 
-use crate::{audio::Recording, transcribe::Transcriber, App};
+use crate::{
+    audio::Recording,
+    overlay::{self, State},
+    transcribe::Transcriber,
+    App,
+};
 use anyhow::{Context, Result};
 use arboard::Clipboard;
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 use std::{
-    sync::mpsc::{channel, Sender},
+    sync::mpsc::{channel, RecvTimeoutError, Sender},
     thread,
     time::Duration,
 };
 use tauri::AppHandle;
+
+const LEVEL_INTERVAL: Duration = Duration::from_millis(70);
+
+#[cfg(target_os = "macos")]
+const MICROPHONE_BLOCKED: &str = "No sound is reaching Ekadanta. Allow it in System Settings > \
+     Privacy & Security > Microphone, then try again";
+#[cfg(windows)]
+const MICROPHONE_BLOCKED: &str = "No sound is reaching Ekadanta. Check that your microphone isn't \
+     muted, and allow it in Settings > Privacy & security > Microphone";
 
 pub enum Shortcut {
     Pressed,
@@ -21,7 +35,19 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Shortcut> {
     let (tx, rx) = channel();
     thread::spawn(move || {
         let mut recording: Option<Recording> = None;
-        for event in rx {
+        loop {
+            // While recording, wake up regularly to move the level bars.
+            let event = match &recording {
+                Some(r) => match rx.recv_timeout(LEVEL_INTERVAL) {
+                    Err(RecvTimeoutError::Timeout) => {
+                        let _ = overlay::show(&app, State::Listening(r.level()));
+                        continue;
+                    }
+                    event => event.ok(),
+                },
+                None => rx.recv().ok(),
+            };
+            let Some(event) = event else { return };
             match event {
                 // Windows repeats "pressed" while the keys are held.
                 Shortcut::Pressed if recording.is_some() => {}
@@ -35,6 +61,10 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Shortcut> {
                         Ok(r) => {
                             recording = Some(r);
                             app.set_listening(true);
+                            // Dictation still works without the indicator.
+                            if let Err(e) = overlay::show(&app, State::Listening(0.0)) {
+                                eprintln!("overlay: {e}");
+                            }
                         }
                         Err(e) => app.report_error(&e),
                     }
@@ -43,7 +73,26 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Shortcut> {
                     let Some(r) = recording.take() else { continue };
                     let audio = r.stop();
                     app.set_listening(false);
-                    let result = transcriber.transcribe(audio).and_then(|text| {
+                    // Never log the words themselves.
+                    let heard = audio.describe();
+                    if audio.is_blocked() {
+                        eprintln!("dictation: {heard}, no sound at all");
+                        app.rest_pill();
+                        app.report_error(&anyhow::anyhow!(MICROPHONE_BLOCKED));
+                        continue;
+                    }
+                    let _ = overlay::show(&app, State::Transcribing);
+                    let text = transcriber.transcribe(audio);
+                    match &text {
+                        Ok(text) => eprintln!("dictation: {heard}, {} characters", text.len()),
+                        Err(_) => eprintln!("dictation: {heard}, failed"),
+                    }
+                    if text.as_ref().is_ok_and(|text| text.is_empty()) {
+                        let _ = overlay::show(&app, State::NoSpeech);
+                        thread::sleep(Duration::from_millis(1200));
+                    }
+                    app.rest_pill();
+                    let result = text.and_then(|text| {
                         if text.is_empty() {
                             return Ok(());
                         }

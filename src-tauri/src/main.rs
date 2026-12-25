@@ -3,17 +3,19 @@
 mod audio;
 mod dictation;
 mod model;
+mod overlay;
 mod transcribe;
 
 use dictation::Shortcut;
+use overlay::Placement;
 use serde::Serialize;
-use std::{path::PathBuf, sync::Mutex, thread};
+use std::{fs, path::PathBuf, sync::Mutex, thread};
 use tauri::{
     image::Image,
     include_image,
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
-    AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder,
+    AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, ShortcutState};
 use transcribe::Transcriber;
@@ -44,6 +46,8 @@ trait App {
     fn set_listening(&self, listening: bool);
     fn report_error(&self, error: &anyhow::Error);
     fn model_ready(&self) -> bool;
+    /// Leaves the pill on screen only while the Ekadanta window is open.
+    fn rest_pill(&self);
     fn show_window(&self);
 }
 
@@ -77,6 +81,14 @@ impl App for AppHandle {
         model::is_installed(&self.state::<Shared>().model_dir)
     }
 
+    fn rest_pill(&self) {
+        if self.get_webview_window("main").is_none() {
+            overlay::hide(self);
+        } else if let Err(e) = overlay::show(self, overlay::State::Idle) {
+            eprintln!("pill: {e}");
+        }
+    }
+
     fn show_window(&self) {
         let app = self.clone();
         // Building a window from an event handler can deadlock on Windows.
@@ -87,10 +99,19 @@ impl App for AppHandle {
             }
             let window = WebviewWindowBuilder::new(&app, "main", WebviewUrl::default())
                 .title("Ekadanta")
-                .inner_size(420.0, 300.0)
+                .inner_size(420.0, 360.0)
                 .build();
             match window {
-                Ok(window) => drop(window.set_focus()),
+                Ok(window) => {
+                    let _ = window.set_focus();
+                    let handle = app.clone();
+                    window.on_window_event(move |event| {
+                        if let WindowEvent::Destroyed = event {
+                            overlay::hide(&handle);
+                        }
+                    });
+                    app.rest_pill();
+                }
                 Err(e) => eprintln!("window: {e}"),
             }
         });
@@ -129,12 +150,16 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
     let handle = app.handle().clone();
-    let model_dir = app.path().app_local_data_dir()?.join("model");
+    let data_dir = app.path().app_local_data_dir()?;
+    fs::create_dir_all(&data_dir)?;
+    let model_dir = data_dir.join("model");
     let transcriber = Transcriber::new(model_dir.clone());
     app.manage(Shared {
         model_dir,
         status: Mutex::new(Status::Ready),
     });
+
+    app.manage(Placement::load(data_dir.join("pill")));
 
     let open = MenuItem::with_id(app, "open", "Open Ekadanta", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
@@ -178,7 +203,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![status, retry_install])
+        .invoke_handler(tauri::generate_handler![
+            status,
+            retry_install,
+            overlay::drag_pill
+        ])
         .setup(setup)
         .build(tauri::generate_context!())
         .expect("could not start Ekadanta")

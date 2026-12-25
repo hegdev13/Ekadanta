@@ -36,6 +36,13 @@ impl Recording {
         })
     }
 
+    /// Loudness of the last moment of audio, from 0 to 1.
+    pub fn level(&self) -> f32 {
+        let samples = self.samples.lock().unwrap();
+        let recent = &samples[samples.len().saturating_sub(self.sample_rate as usize / 15)..];
+        loudness(recent)
+    }
+
     pub fn stop(self) -> Audio {
         drop(self.stream);
         let samples = std::mem::take(&mut *self.samples.lock().unwrap());
@@ -66,6 +73,15 @@ where
     )?)
 }
 
+/// Maps -55 dB..-15 dB, roughly a quiet room to clear speech, onto 0..1.
+fn loudness(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let power = samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
+    ((10.0 * power.log10() + 55.0) / 40.0).clamp(0.0, 1.0)
+}
+
 fn mono<T: Sample>(data: &[T], channels: usize) -> impl Iterator<Item = f32> + '_
 where
     f32: FromSample<T>,
@@ -76,6 +92,14 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn loudness_runs_from_silence_to_speech() {
+        assert_eq!(super::loudness(&[]), 0.0);
+        assert_eq!(super::loudness(&[0.0; 100]), 0.0);
+        assert!((super::loudness(&[0.0178; 100]) - 0.5).abs() < 0.01); // -35 dB
+        assert_eq!(super::loudness(&[0.5; 100]), 1.0);
+    }
+
     #[test]
     fn mixes_channels_to_mono() {
         let stereo = [1.0f32, 0.0, -0.5, -0.5];
