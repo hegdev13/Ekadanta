@@ -200,21 +200,26 @@ fn build(app: &AppHandle) -> Result<WebviewWindow> {
 /// The screen area under the pointer, and the pointer's position on it.
 fn pointer(app: &AppHandle) -> Result<(Area, f64, f64)> {
     let pointer = app.cursor_position()?;
-    let monitor = match app.monitor_from_point(pointer.x, pointer.y)? {
-        Some(monitor) => monitor,
-        None => app.primary_monitor()?.context("no screen found")?,
-    };
+    let primary = app.primary_monitor()?.context("no screen found")?;
+    // macOS looks screens up in logical points, and scales the pointer by the
+    // primary screen even when it is on another one.
+    #[cfg(target_os = "macos")]
+    let (x, y) = pointer.to_logical::<f64>(primary.scale_factor()).into();
+    #[cfg(windows)]
+    let (x, y) = (pointer.x, pointer.y);
+    let monitor = app.monitor_from_point(x, y)?.unwrap_or(primary.clone());
     let scale = monitor.scale_factor();
     let origin = monitor.work_area().position.to_logical::<f64>(scale);
     let size = monitor.work_area().size.to_logical::<f64>(scale);
-    let pointer = pointer.to_logical::<f64>(scale);
+    #[cfg(windows)]
+    let (x, y) = pointer.to_logical::<f64>(scale).into();
     let area = Area {
         x: origin.x,
         y: origin.y,
         width: size.width,
         height: size.height,
     };
-    Ok((area, pointer.x, pointer.y))
+    Ok((area, x, y))
 }
 
 #[cfg(target_os = "macos")]

@@ -211,13 +211,14 @@ fn main() {
         .setup(setup)
         .build(tauri::generate_context!())
         .expect("could not start Ekadanta")
-        .run(|_, event| {
+        .run(|_app, event| match event {
             // Closing the window leaves the app in the tray; Quit passes an exit code.
-            if let RunEvent::ExitRequested {
+            RunEvent::ExitRequested {
                 api, code: None, ..
-            } = event
-            {
-                api.prevent_exit();
-            }
+            } => api.prevent_exit(),
+            // Opening the app again while it is running.
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } => _app.show_window(),
+            _ => {}
         });
 }

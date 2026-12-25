@@ -227,7 +227,10 @@ mod tests {
                 &format!(
                     "Add-Type -AssemblyName System.Speech; \
                  $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
-                 $s.SetOutputToWaveFile('{file}'); $s.Speak('{text}'); $s.Dispose()"
+                 $f = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo({rate}, \
+                     [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, \
+                     [System.Speech.AudioFormat.AudioChannel]::Mono); \
+                 $s.SetOutputToWaveFile('{file}', $f); $s.Speak('{text}'); $s.Dispose()"
                 ),
             ])
             .status();
