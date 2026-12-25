@@ -1,39 +1,86 @@
-//! Microphone capture. Audio is only ever held in memory.
+//! Microphone and computer audio capture. Audio is only ever held in memory.
 
 use crate::transcribe::Audio;
 use anyhow::{bail, Context, Result};
 use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
-    FromSample, Sample, SampleFormat, SizedSample, Stream, SupportedStreamConfig,
+    Device, DeviceId, ErrorKind, FromSample, Sample, SampleFormat, SizedSample, Stream,
+    SupportedStreamConfig,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+
+#[derive(Clone, Copy)]
+pub enum Source {
+    Microphone,
+    /// Everything the computer plays, such as the other side of a call.
+    Computer,
+}
+
+impl Source {
+    fn device(self) -> Result<Device> {
+        let host = cpal::default_host();
+        match self {
+            Source::Microphone => host.default_input_device().context("no microphone found"),
+            Source::Computer => host
+                .default_output_device()
+                .context("no speakers or headphones found"),
+        }
+    }
+}
 
 pub struct Recording {
+    source: Source,
+    device: Option<DeviceId>,
     stream: Stream,
     samples: Arc<Mutex<Vec<f32>>>,
     sample_rate: i32,
+    failed: Arc<AtomicBool>,
 }
 
 impl Recording {
-    pub fn from_microphone() -> Result<Self> {
-        let device = cpal::default_host()
-            .default_input_device()
-            .context("no microphone found")?;
-        let config = device.default_input_config()?;
+    pub fn start(source: Source) -> Result<Self> {
+        let device = source.device()?;
+        // Opening an output device as an input records what it plays.
+        let config = match source {
+            Source::Microphone => device.default_input_config()?,
+            Source::Computer => device.default_output_config()?,
+        };
         let sample_rate = config.sample_rate() as i32;
         let samples = Arc::new(Mutex::new(Vec::new()));
+        let failed = Arc::new(AtomicBool::new(false));
+        let (s, f) = (samples.clone(), failed.clone());
         let stream = match config.sample_format() {
-            SampleFormat::F32 => open::<f32>(&device, config, samples.clone()),
-            SampleFormat::I16 => open::<i16>(&device, config, samples.clone()),
-            SampleFormat::I32 => open::<i32>(&device, config, samples.clone()),
-            other => bail!("unsupported microphone format {other}"),
+            SampleFormat::F32 => open::<f32>(&device, config, s, f),
+            SampleFormat::I16 => open::<i16>(&device, config, s, f),
+            SampleFormat::I32 => open::<i32>(&device, config, s, f),
+            other => bail!("unsupported audio format {other}"),
         }?;
         stream.play()?;
         Ok(Self {
+            source,
+            device: device.id().ok(),
             stream,
             samples,
             sample_rate,
+            failed,
         })
+    }
+
+    /// True once the device failed or the user switched to another one.
+    pub fn is_stale(&self) -> bool {
+        let current = self.source.device().ok().and_then(|d| d.id().ok());
+        self.failed.load(Ordering::Relaxed) || current != self.device
+    }
+
+    /// Returns what was recorded since the last call, and keeps recording.
+    pub fn take(&self) -> Audio {
+        Audio {
+            samples: std::mem::take(&mut *self.samples.lock().unwrap()),
+            sample_rate: self.sample_rate,
+        }
     }
 
     /// Loudness of the last moment of audio, from 0 to 1.
@@ -44,19 +91,16 @@ impl Recording {
     }
 
     pub fn stop(self) -> Audio {
-        drop(self.stream);
-        let samples = std::mem::take(&mut *self.samples.lock().unwrap());
-        Audio {
-            samples,
-            sample_rate: self.sample_rate,
-        }
+        let _ = self.stream.pause();
+        self.take()
     }
 }
 
 fn open<T>(
-    device: &cpal::Device,
+    device: &Device,
     config: SupportedStreamConfig,
     samples: Arc<Mutex<Vec<f32>>>,
+    failed: Arc<AtomicBool>,
 ) -> Result<Stream>
 where
     T: SizedSample,
@@ -68,7 +112,13 @@ where
         move |data: &[T], _: &_| {
             samples.lock().unwrap().extend(mono(data, channels));
         },
-        |e| eprintln!("microphone: {e}"),
+        move |e| {
+            eprintln!("audio: {e}");
+            // These two are hiccups; the stream carries on.
+            if !matches!(e.kind(), ErrorKind::Xrun | ErrorKind::RealtimeDenied) {
+                failed.store(true, Ordering::Relaxed);
+            }
+        },
         None,
     )?)
 }

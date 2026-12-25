@@ -4,12 +4,35 @@
 <title>Ekadanta</title>
 <link rel="stylesheet" href="style.css">
 <main>
-  <h1>Dictate anywhere</h1>
-  <p>Hold <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Space</kbd>, speak, then let go. Your words appear where you're typing.</p>
-  <p>Drag the pill to any edge of the screen. It stands upright at the sides, and it's visible while this window is open or you're talking.</p>
   <p id="status" role="status"></p>
   <progress id="progress" max="100" hidden aria-label="Speech model download"></progress>
   <button id="retry" hidden>Try again</button>
+
+  <section>
+    <div class="row">
+      <input id="title" placeholder="Meeting title" aria-label="Meeting title">
+      <button id="start" class="primary">Start meeting</button>
+      <span id="clock" hidden></span>
+      <button id="stop" hidden>Stop</button>
+    </div>
+    <p id="warning" class="error" role="alert" hidden></p>
+    <p id="hint" class="quiet">Transcribes your microphone and this computer's sound. Wear headphones so lines don't appear twice, and tell people you're transcribing.</p>
+    <div id="live" hidden>
+      <textarea id="notes" placeholder="Your notes" aria-label="Your notes"></textarea>
+      <div id="transcript" tabindex="0" aria-label="Live transcript"></div>
+    </div>
+  </section>
+
+  <section id="past-section" hidden>
+    <h2>Past meetings</h2>
+    <ul id="past"></ul>
+  </section>
+
+  <section>
+    <h2>Dictate anywhere</h2>
+    <p>Hold <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Space</kbd>, speak, then let go. Your words appear where you're typing.</p>
+    <p class="quiet">Drag the pill to any screen edge. It shows while you talk and while this window is open.</p>
+  </section>
 </main>
 <script src="main.js"></script>
 </html>

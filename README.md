@@ -1,15 +1,17 @@
 # Ekadanta
 
-Local speech to text for Mac and Windows. Hold a shortcut, speak, and your words appear in the app you're using. Audio stays in memory, is never saved, and never leaves your computer.
+Local speech to text for Mac and Windows. Dictate into any app, or transcribe a meeting without a bot joining the call. Audio stays in memory, is never saved, and never leaves your computer.
 
-**Status:** early. Dictation is still being tested on Mac. The Windows version builds and passes automated tests, but nobody has tried it on a real PC yet. Meeting transcripts come next.
+**Status:** early. Dictation works on Mac. Meetings pass automated tests but have not been tried in a real call yet. The Windows version builds and passes automated tests, but nobody has tried it on a real PC yet.
 
 ## Use it
 
-Hold **Ctrl+Shift+Space**, speak English, then let go. A small pill shows that Ekadanta is listening. To move it, open Ekadanta from the menu bar or tray and drag the pill to any screen edge.
+**Dictate:** hold **Ctrl+Shift+Space**, speak English, then let go. A small pill shows that Ekadanta is listening. To move it, open Ekadanta from the menu bar or tray and drag the pill to any screen edge.
+
+**Meetings:** open Ekadanta and press **Start meeting**. It transcribes your microphone ("Me") and the computer's sound ("Them"), and saves your notes and the transcript as Markdown in the `Ekadanta` folder in your home folder. Wear headphones, or the other side can appear twice. Tell people you're transcribing; in some places the law requires it.
 
 - The first launch downloads the speech model (111 MB). After that, Ekadanta works offline.
-- On Mac, allow **Microphone** and **Accessibility** when asked. Accessibility is what lets it paste for you.
+- On Mac, allow **Microphone** and **Accessibility** when asked. Accessibility is what lets it paste for you. Meetings also need **Screen & System Audio Recording**.
 - Ekadanta pastes through the clipboard, then puts your previous clipboard text back. Copied images and files are not restored.
 
 ## Build it

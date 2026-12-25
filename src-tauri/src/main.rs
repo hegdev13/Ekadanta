@@ -2,14 +2,24 @@
 
 mod audio;
 mod dictation;
+mod meeting;
 mod model;
 mod overlay;
 mod transcribe;
 
 use dictation::Shortcut;
+use meeting::Meetings;
 use overlay::Placement;
 use serde::Serialize;
-use std::{fs, path::PathBuf, sync::Mutex, thread};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
+    thread,
+};
 use tauri::{
     image::Image,
     include_image,
@@ -38,12 +48,15 @@ enum Status {
 struct Shared {
     model_dir: PathBuf,
     status: Mutex<Status>,
+    /// How many things are recording: a dictation, a meeting, or both.
+    recordings: AtomicUsize,
 }
 
 /// What the rest of the app needs from the interface.
 trait App {
     fn set_status(&self, status: Status);
-    fn set_listening(&self, listening: bool);
+    /// Turns the tray icon red while anything is recording.
+    fn set_recording(&self, recording: bool);
     fn report_error(&self, error: &anyhow::Error);
     fn model_ready(&self) -> bool;
     /// Leaves the pill on screen only while the Ekadanta window is open.
@@ -57,10 +70,14 @@ impl App for AppHandle {
         let _ = self.emit("status", status);
     }
 
-    fn set_listening(&self, listening: bool) {
-        if listening {
-            self.set_status(Status::Ready); // clears an earlier error
-        }
+    fn set_recording(&self, recording: bool) {
+        let count = &self.state::<Shared>().recordings;
+        let others = if recording {
+            count.fetch_add(1, Ordering::SeqCst)
+        } else {
+            count.fetch_sub(1, Ordering::SeqCst) - 1
+        };
+        let listening = recording || others > 0;
         if let Some(tray) = self.tray_by_id(TRAY) {
             // Template icons follow the menu bar colour; the listening icon stays red.
             let _ = if listening {
@@ -99,7 +116,7 @@ impl App for AppHandle {
             }
             let window = WebviewWindowBuilder::new(&app, "main", WebviewUrl::default())
                 .title("Ekadanta")
-                .inner_size(420.0, 360.0)
+                .inner_size(560.0, 680.0)
                 .build();
             match window {
                 Ok(window) => {
@@ -157,8 +174,14 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(Shared {
         model_dir,
         status: Mutex::new(Status::Ready),
+        recordings: AtomicUsize::new(0),
     });
 
+    app.manage(Meetings::new(
+        app.path().home_dir()?.join("Ekadanta"),
+        data_dir.join("model"),
+        transcriber.clone(),
+    ));
     app.manage(Placement::load(data_dir.join("pill")));
 
     let open = MenuItem::with_id(app, "open", "Open Ekadanta", true, None::<&str>)?;
@@ -169,7 +192,16 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .menu(&Menu::with_items(app, &[&open, &quit])?)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => app.show_window(),
-            "quit" => app.exit(0),
+            "quit" => {
+                // Finishing a meeting can take a moment; keep the interface alive.
+                let app = app.clone();
+                thread::spawn(move || {
+                    if let Err(e) = meeting::stop(&app) {
+                        eprintln!("meeting: {e}");
+                    }
+                    app.exit(0);
+                });
+            }
             _ => {}
         })
         .build(app)?;
@@ -206,7 +238,13 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             status,
             retry_install,
-            overlay::drag_pill
+            overlay::drag_pill,
+            meeting::start_meeting,
+            meeting::edit_meeting,
+            meeting::stop_meeting,
+            meeting::current_meeting,
+            meeting::past_meetings,
+            meeting::open_meeting
         ])
         .setup(setup)
         .build(tauri::generate_context!())

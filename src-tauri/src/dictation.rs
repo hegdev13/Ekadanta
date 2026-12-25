@@ -1,10 +1,10 @@
 //! Hold the shortcut, speak, release: the text is pasted into the active app.
 
 use crate::{
-    audio::Recording,
+    audio::{Recording, Source},
     overlay::{self, State},
     transcribe::Transcriber,
-    App,
+    App, Status,
 };
 use anyhow::{Context, Result};
 use arboard::Clipboard;
@@ -19,10 +19,12 @@ use tauri::AppHandle;
 const LEVEL_INTERVAL: Duration = Duration::from_millis(70);
 
 #[cfg(target_os = "macos")]
-const MICROPHONE_BLOCKED: &str = "No sound is reaching Ekadanta. Allow it in System Settings > \
+pub const MICROPHONE_BLOCKED: &str =
+    "No sound is reaching Ekadanta. Allow it in System Settings > \
      Privacy & Security > Microphone, then try again";
 #[cfg(windows)]
-const MICROPHONE_BLOCKED: &str = "No sound is reaching Ekadanta. Check that your microphone isn't \
+pub const MICROPHONE_BLOCKED: &str =
+    "No sound is reaching Ekadanta. Check that your microphone isn't \
      muted, and allow it in Settings > Privacy & security > Microphone";
 
 pub enum Shortcut {
@@ -57,10 +59,11 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Shortcut> {
                         continue;
                     }
                     transcriber.preload();
-                    match Recording::from_microphone() {
+                    match Recording::start(Source::Microphone) {
                         Ok(r) => {
                             recording = Some(r);
-                            app.set_listening(true);
+                            app.set_status(Status::Ready); // clears an earlier error
+                            app.set_recording(true);
                             // Dictation still works without the indicator.
                             if let Err(e) = overlay::show(&app, State::Listening(0.0)) {
                                 eprintln!("overlay: {e}");
@@ -72,7 +75,7 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Shortcut> {
                 Shortcut::Released => {
                     let Some(r) = recording.take() else { continue };
                     let audio = r.stop();
-                    app.set_listening(false);
+                    app.set_recording(false);
                     // Never log the words themselves.
                     let heard = audio.describe();
                     if audio.is_blocked() {

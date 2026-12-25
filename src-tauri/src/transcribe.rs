@@ -21,6 +21,9 @@ const MAX_CLIP_SECONDS: usize = 15;
 /// Audio kept on each side of detected speech; the detector reacts slightly late.
 const PADDING: usize = SAMPLE_RATE as usize / 5;
 
+/// Samples the voice detector looks at in one go.
+const WINDOW: usize = 512;
+
 pub struct Audio {
     pub samples: Vec<f32>,
     pub sample_rate: i32,
@@ -108,6 +111,131 @@ fn worker(model_dir: PathBuf, jobs: Receiver<Job>) {
     }
 }
 
+fn voice_detector(model_dir: &Path, max_seconds: usize) -> Result<VoiceActivityDetector> {
+    let model = model_dir.join(model::VAD).to_string_lossy().into_owned();
+    let config = VadModelConfig {
+        silero_vad: SileroVadModelConfig {
+            model: Some(model),
+            threshold: 0.5,
+            min_silence_duration: 0.4,
+            min_speech_duration: 0.2,
+            max_speech_duration: max_seconds as f32,
+            window_size: WINDOW as i32,
+        },
+        sample_rate: SAMPLE_RATE,
+        num_threads: 1,
+        ..Default::default()
+    };
+    VoiceActivityDetector::create(&config, 60.0).context("could not load the voice detector")
+}
+
+/// A stretch of speech found in a live recording.
+pub struct Clip {
+    /// Seconds from the start of the recording.
+    pub at: f32,
+    pub audio: Audio,
+}
+
+/// Cuts a live recording into clips of speech, using little memory however
+/// long it runs.
+pub struct Splitter {
+    vad: VoiceActivityDetector,
+    resampler: Option<LinearResampler>,
+    /// Recent 16 kHz audio, so clips can include padding.
+    recent: Vec<f32>,
+    /// Total samples received, and how many of those the detector has seen.
+    received: usize,
+    checked: usize,
+}
+
+impl Splitter {
+    pub fn new(model_dir: &Path) -> Result<Self> {
+        Ok(Self {
+            // One second short of the limit, which leaves room for padding.
+            vad: voice_detector(model_dir, MAX_CLIP_SECONDS - 1)?,
+            resampler: None,
+            recent: Vec::new(),
+            received: 0,
+            checked: 0,
+        })
+    }
+
+    /// Adds audio whose last sample was recorded `now` seconds in.
+    pub fn push(&mut self, audio: Audio, now: f32) -> Result<Vec<Clip>> {
+        if audio.samples.is_empty() {
+            return Ok(Vec::new());
+        }
+        // After a gap, put the audio where it belongs rather than right after
+        // the last sound. The slack absorbs ordinary delivery delays.
+        let seconds = audio.samples.len() as f32 / audio.sample_rate as f32;
+        let mut clips = self.fill_silence(now - seconds - 0.25);
+        if audio.sample_rate == SAMPLE_RATE {
+            clips.extend(self.push_16k(&audio.samples));
+            return Ok(clips);
+        }
+        // The rate changes when the user switches to another device.
+        let resampler = match self.resampler.take() {
+            Some(r) if r.input_sample_rate() == audio.sample_rate => r,
+            _ => LinearResampler::create(audio.sample_rate, SAMPLE_RATE)
+                .context("unsupported sample rate")?,
+        };
+        let samples = resampler.resample(&audio.samples, false);
+        self.resampler = Some(resampler);
+        clips.extend(self.push_16k(&samples));
+        Ok(clips)
+    }
+
+    /// Adds silence if less than `seconds` of audio has arrived. Windows sends
+    /// nothing while the computer is quiet, which would shift later timestamps.
+    pub fn fill_silence(&mut self, seconds: f32) -> Vec<Clip> {
+        let expected = (seconds.max(0.0) * SAMPLE_RATE as f32) as usize;
+        self.push_16k(&vec![0.0; expected.saturating_sub(self.received)])
+    }
+
+    pub fn finish(mut self) -> Vec<Clip> {
+        self.vad.flush();
+        self.clips()
+    }
+
+    fn push_16k(&mut self, samples: &[f32]) -> Vec<Clip> {
+        self.recent.extend_from_slice(samples);
+        self.received += samples.len();
+        let mut clips = Vec::new();
+        while self.checked + WINDOW <= self.received {
+            let from = self.checked - self.recent_start();
+            self.vad.accept_waveform(&self.recent[from..from + WINDOW]);
+            self.checked += WINDOW;
+            clips.extend(self.clips());
+        }
+        let keep = (2 * MAX_CLIP_SECONDS * SAMPLE_RATE as usize).min(self.recent.len());
+        self.recent.drain(..self.recent.len() - keep);
+        clips
+    }
+
+    fn recent_start(&self) -> usize {
+        self.received - self.recent.len()
+    }
+
+    fn clips(&mut self) -> Vec<Clip> {
+        let mut clips = Vec::new();
+        while let Some(segment) = self.vad.front() {
+            let start = segment.start() as usize;
+            let end = (start + segment.samples().len() + PADDING).min(self.received);
+            let from = start.saturating_sub(PADDING).max(self.recent_start());
+            let offset = self.recent_start();
+            clips.push(Clip {
+                at: start as f32 / SAMPLE_RATE as f32,
+                audio: Audio {
+                    samples: self.recent[from - offset..end - offset].to_vec(),
+                    sample_rate: SAMPLE_RATE,
+                },
+            });
+            self.vad.pop();
+        }
+        clips
+    }
+}
+
 struct Engine {
     recognizer: OfflineRecognizer,
     vad: VoiceActivityDetector,
@@ -121,24 +249,10 @@ impl Engine {
         config.model_config.moonshine.merged_decoder = path(model::DECODER);
         config.model_config.tokens = path(model::TOKENS);
         config.model_config.num_threads = 4;
-        let vad = VadModelConfig {
-            silero_vad: SileroVadModelConfig {
-                model: path(model::VAD),
-                threshold: 0.5,
-                min_silence_duration: 0.4,
-                min_speech_duration: 0.2,
-                max_speech_duration: MAX_CLIP_SECONDS as f32,
-                window_size: 512,
-            },
-            sample_rate: SAMPLE_RATE,
-            num_threads: 1,
-            ..Default::default()
-        };
         Ok(Self {
             recognizer: OfflineRecognizer::create(&config)
                 .context("could not load the speech model")?,
-            vad: VoiceActivityDetector::create(&vad, 60.0)
-                .context("could not load the voice detector")?,
+            vad: voice_detector(dir, MAX_CLIP_SECONDS)?,
         })
     }
 
@@ -170,7 +284,7 @@ impl Engine {
             }
         };
         self.vad.reset();
-        for window in samples.chunks(512) {
+        for window in samples.chunks(WINDOW) {
             self.vad.accept_waveform(window);
             drain();
         }
@@ -200,12 +314,29 @@ fn to_16k(audio: Audio) -> Result<Vec<f32>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
-    use std::{process::Command, time::Instant};
+    use std::{
+        process::Command,
+        sync::{Mutex, OnceLock},
+        time::Instant,
+    };
+
+    /// Downloads the model once for all tests.
+    pub fn model_dir() -> &'static Path {
+        static DIR: OnceLock<PathBuf> = OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-model");
+            model::install(&dir, |_| {}).unwrap();
+            dir
+        })
+    }
 
     /// Speaks `text` with the system voice and returns the audio.
-    fn speak(name: &str, rate: u32, text: &str) -> Audio {
+    pub fn speak(name: &str, rate: u32, text: &str) -> Audio {
+        // Some voices come out damaged when several are generated at once.
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let path = std::env::temp_dir().join(format!("ekadanta-{}-{name}.wav", std::process::id()));
         let file = path.to_str().unwrap();
         #[cfg(target_os = "macos")]
@@ -243,13 +374,10 @@ mod tests {
         }
     }
 
-    // One test, so the model is downloaded and loaded only once.
     #[test]
     fn transcribes_generated_speech() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-model");
-        model::install(&dir, |_| {}).unwrap();
         let start = Instant::now();
-        let engine = Engine::load(&dir).unwrap();
+        let engine = Engine::load(model_dir()).unwrap();
         println!("load: {:?}", start.elapsed());
 
         let run = |audio: Audio| {
