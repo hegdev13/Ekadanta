@@ -36,7 +36,9 @@ pub const MICROPHONE_BLOCKED: &str =
 
 #[cfg(target_os = "macos")]
 const TYPING_BLOCKED: &str = "Your text is on the clipboard. To let Ekadanta type for you, \
-     allow it in System Settings > Privacy & Security > Accessibility";
+     open System Settings > Privacy & Security > Device Control and Data Access \
+     (called Accessibility before macOS 27). If Ekadanta is already on there, \
+     remove it with the minus button and add it again";
 #[cfg(windows)]
 const TYPING_BLOCKED: &str = "Ekadanta couldn't type here. Your text is on the clipboard";
 

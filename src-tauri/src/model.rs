@@ -9,19 +9,27 @@ use std::{
 };
 
 const RELEASE: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models";
-const SPEECH_ARCHIVE: &str = "sherpa-onnx-moonshine-base-en-quantized-2026-02-27.tar.bz2";
-const SPEECH_SHA256: &str = "43232c1d13013d37317163baec3135bd771a186a4356f28c889bab453bb0e891";
-const SPEECH_BYTES: u64 = 111_266_225;
+const SPEECH_ARCHIVE: &str = "sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8.tar.bz2";
+const SPEECH_SHA256: &str = "f628312e9fdf8686374cb01a69425c41732529d540860311f16f37cbc32cfe9b";
+const SPEECH_BYTES: u64 = 108_035_095;
 const VAD_SHA256: &str = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6";
 
-pub const ENCODER: &str = "encoder_model.ort";
-pub const DECODER: &str = "decoder_model_merged.ort";
+pub const ENCODER: &str = "encoder.int8.onnx";
+pub const DECODER: &str = "decoder.int8.onnx";
+pub const JOINER: &str = "joiner.int8.onnx";
 pub const TOKENS: &str = "tokens.txt";
 pub const VAD: &str = "silero_vad.onnx";
-const SPEECH_FILES: [&str; 4] = [ENCODER, DECODER, TOKENS, "LICENSE"];
+const SPEECH_FILES: [&str; 4] = [ENCODER, DECODER, JOINER, TOKENS];
+/// Left by the Moonshine model used before. Its tokens would pass for ours.
+const OLD_FILES: [&str; 4] = [
+    "encoder_model.ort",
+    "decoder_model_merged.ort",
+    TOKENS,
+    "LICENSE",
+];
 
 pub fn is_installed(dir: &Path) -> bool {
-    [ENCODER, DECODER, TOKENS, VAD]
+    [ENCODER, DECODER, JOINER, TOKENS, VAD]
         .iter()
         .all(|f| dir.join(f).is_file())
 }
@@ -32,6 +40,9 @@ pub fn install(dir: &Path, mut progress: impl FnMut(u8)) -> Result<()> {
         return Ok(());
     }
     fs::create_dir_all(dir)?;
+    for file in OLD_FILES {
+        let _ = fs::remove_file(dir.join(file));
+    }
 
     let vad = dir.join("vad.part");
     download(&format!("{RELEASE}/{VAD}"), &vad, VAD_SHA256, |_| {})?;

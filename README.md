@@ -10,16 +10,16 @@ Local speech to text for Mac and Windows. Dictate into any app, or transcribe a 
 
 **Meetings:** open Ekadanta and press **Start meeting**. It transcribes your microphone ("Me") and the computer's sound ("Them"), and saves your notes and the transcript as Markdown in the `Ekadanta` folder in your home folder. Wear headphones, or the other side can appear twice. Tell people you're transcribing; in some places the law requires it.
 
-- The first launch downloads the speech model (111 MB). After that, Ekadanta works offline.
+- The first launch downloads the speech model (108 MB). After that, Ekadanta works offline.
 
 ## Permissions
 
-macOS asks for each one the first time it is needed.
+macOS asks for each one the first time it is needed. If you build Ekadanta yourself, a rebuild can leave an old approval that looks on but no longer works: remove Ekadanta from that list and add it again.
 
 | Permission | Used for | Without it |
 |---|---|---|
 | Microphone | Hearing you, only while you dictate or record a meeting | Nothing can be transcribed |
-| Accessibility | Typing the text into the app you're using | Dictated text goes to your clipboard to paste yourself |
+| Device Control and Data Access (called Accessibility before macOS 27) | Typing the text into the app you're using | Dictated text goes to your clipboard to paste yourself |
 | System Audio Recording | Hearing the other side of a meeting | Meetings contain only your side |
 
 Ekadanta does not need to record your screen, watch your keyboard or read your clipboard, and it needs no administrator rights. Windows has only the microphone setting, which is usually already on.
@@ -36,4 +36,4 @@ On Windows, use `--bundles nsis`.
 
 ## Credits
 
-Speech recognition by [Moonshine](https://github.com/moonshine-ai/moonshine) (MIT), running on [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) (Apache-2.0). Ekadanta is MIT licensed.
+Speech recognition by [Parakeet TDT-CTC 110M](https://huggingface.co/nvidia/parakeet-tdt_ctc-110m) by NVIDIA ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), converted to ONNX and quantized by the sherpa-onnx project. It runs on [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) (Apache-2.0). Ekadanta is MIT licensed.

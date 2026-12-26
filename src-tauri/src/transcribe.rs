@@ -256,8 +256,10 @@ impl Engine {
     fn load(dir: &Path) -> Result<Self> {
         let path = |f: &str| Some(dir.join(f).to_string_lossy().into_owned());
         let mut config = OfflineRecognizerConfig::default();
-        config.model_config.moonshine.encoder = path(model::ENCODER);
-        config.model_config.moonshine.merged_decoder = path(model::DECODER);
+        config.model_config.transducer.encoder = path(model::ENCODER);
+        config.model_config.transducer.decoder = path(model::DECODER);
+        config.model_config.transducer.joiner = path(model::JOINER);
+        config.model_config.model_type = Some("nemo_transducer".into());
         config.model_config.tokens = path(model::TOKENS);
         config.model_config.num_threads = 4;
         Ok(Self {

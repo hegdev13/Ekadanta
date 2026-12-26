@@ -37,5 +37,6 @@ To see diagnostics from the real app, start it with `open --stderr /tmp/ekadanta
 - Creating a window inside an event handler can deadlock on Windows, so `show_window` uses its own thread.
 - macOS also sends silence, not an error, when computer-audio recording is denied. Windows sends nothing at all while the computer is quiet.
 - Bluetooth microphones send pure silence for a second or more after opening, and can change sample rate. Speech labelled 44.1 or 48 kHz that is really 16 kHz sounds loud but is never recognised, so `Recording::is_stale` also checks the rate.
-- Local Mac builds are ad-hoc signed, so macOS may ask for permissions again after a rebuild.
+- Mac builds are ad-hoc signed unless `APPLE_SIGNING_IDENTITY` names a certificate. This Mac has a self-signed one: build with `APPLE_SIGNING_IDENTITY="Ekadanta Dev"` so permissions survive rebuilds. After an ad-hoc rebuild, the permissions already given stop working. System Settings can still show the switch on; the entry has to be removed and added again.
+- macOS 27 renamed the Accessibility permission to "Device Control and Data Access".
 - Don't generate speech samples with several `say` processes at once: some voices come out damaged and look like model errors.
