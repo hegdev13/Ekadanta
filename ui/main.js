@@ -30,6 +30,18 @@ const showMode = () => invoke("dictation_mode").then((mode) => modes.forEach((m)
 modes.forEach((m) => (m.onchange = () => invoke("set_dictation_mode", { mode: m.value }).catch(showError)));
 showMode();
 
+// Microphone
+
+async function showMicrophones() {
+  const { chosen, all } = await invoke("microphones");
+  const options = [["", "Automatic"], ...all];
+  if (chosen && !all.some(([id]) => id === chosen)) options.push([chosen, "Your choice (not connected)"]);
+  $("microphone").replaceChildren(...options.map(([id, name]) => new Option(name, id, false, id === (chosen ?? ""))));
+}
+$("microphone").onchange = () => invoke("set_microphone", { id: $("microphone").value }).catch(showError);
+window.addEventListener("focus", showMicrophones); // devices come and go
+showMicrophones();
+
 // Meetings
 
 let startedAt = null; // when the current meeting started, or null

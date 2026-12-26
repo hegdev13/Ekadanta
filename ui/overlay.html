@@ -3,9 +3,15 @@
 <meta charset="utf-8">
 <title>Ekadanta pill</title>
 <link rel="stylesheet" href="overlay.css">
-<div id="pill" class="idle" role="img" aria-label="Ekadanta">
-  <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
-  <span>No speech heard</span>
+<div id="pill" class="idle">
+  <div id="meter" role="img" aria-label="Ekadanta">
+    <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+    <span>No speech</span>
+  </div>
+  <button id="close" aria-label="Hide the pill">
+    <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M1 1 9 9M9 1 1 9"/></svg>
+  </button>
 </div>
+<div id="bubble" hidden><div><p id="text"></p></div></div>
 <script src="overlay.js"></script>
 </html>

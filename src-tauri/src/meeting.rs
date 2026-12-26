@@ -2,7 +2,7 @@
 //! keeps a Markdown file with the user's notes and a timestamped transcript.
 
 use crate::{
-    audio::{Recording, Source},
+    audio::{MicrophoneSetting, Recording, Source},
     dictation::MICROPHONE_BLOCKED,
     transcribe::{Clip, Splitter, Transcriber},
     App,
@@ -180,7 +180,7 @@ impl Side {
         }
         clips.extend(self.splitter.fill_silence(elapsed - LATE));
         if self.recording.is_none() {
-            self.recording = Recording::start(self.source)
+            self.recording = Recording::start(self.source.clone())
                 .inspect_err(|e| eprintln!("{:?}: {e}", self.speaker))
                 .ok();
         }
@@ -222,9 +222,12 @@ fn start(app: &AppHandle, title: &str) -> Result<Snapshot> {
         bail!("A meeting is already being recorded");
     }
 
-    let mut me = Side::new(Speaker::Me, Source::Microphone, &meetings.model_dir)?;
+    // On a call the headset is awake already, and is what the others hear.
+    let microphone = app.state::<MicrophoneSetting>().source(Source::Microphone);
+    let mut me = Side::new(Speaker::Me, microphone, &meetings.model_dir)?;
     let them = Side::new(Speaker::Them, Source::Computer, &meetings.model_dir)?;
-    me.recording = Some(Recording::start(me.source).context("could not open the microphone")?);
+    me.recording =
+        Some(Recording::start(me.source.clone()).context("could not open the microphone")?);
 
     fs::create_dir_all(&meetings.folder)
         .with_context(|| format!("could not create {}", meetings.folder.display()))?;

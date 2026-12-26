@@ -1,6 +1,7 @@
 //! The small floating pill. While dictating it shows the microphone level above
-//! every window and lets clicks through. While the Ekadanta window is open it can
-//! be dragged; it snaps to the nearest screen edge, upright at the sides.
+//! every window, with the words so far in a bubble beside it, and lets clicks
+//! through except on its cross. While the Ekadanta window is open it can be
+//! dragged; it snaps to the nearest screen edge, upright at the sides.
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -14,6 +15,13 @@ const LABEL: &str = "overlay";
 const LENGTH: f64 = 132.0;
 const THICKNESS: f64 = 40.0;
 const MARGIN: f64 = 16.0;
+/// The end of the pill that holds the cross.
+const CROSS: f64 = 34.0;
+/// Room for the bubble: beside an upright pill, or above or below a flat one.
+const BUBBLE_WIDTH: f64 = 340.0;
+const BUBBLE_HEIGHT: f64 = 96.0;
+/// Enough words to fill the bubble.
+const MAX_TEXT: usize = 240;
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(tag = "state", content = "level", rename_all = "lowercase")]
@@ -29,7 +37,7 @@ pub enum State {
 }
 
 /// A usable screen area in logical pixels, clear of the Dock or taskbar.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Area {
     x: f64,
     y: f64,
@@ -37,8 +45,26 @@ struct Area {
     height: f64,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Edge {
+impl Area {
+    fn contains(self, x: f64, y: f64) -> bool {
+        (self.x..self.x + self.width).contains(&x) && (self.y..self.y + self.height).contains(&y)
+    }
+}
+
+/// What the page draws.
+#[derive(Clone, Serialize)]
+struct View<'a> {
+    #[serde(flatten)]
+    state: State,
+    text: &'a str,
+    edge: Edge,
+    /// How far into the window a flat pill starts.
+    offset: f64,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Edge {
     Top,
     Bottom,
     Left,
@@ -81,14 +107,7 @@ impl Spot {
         }
     }
 
-    fn size(self) -> LogicalSize<f64> {
-        match self.edge {
-            Edge::Top | Edge::Bottom => LogicalSize::new(LENGTH, THICKNESS),
-            Edge::Left | Edge::Right => LogicalSize::new(THICKNESS, LENGTH),
-        }
-    }
-
-    fn position(self, area: Area) -> LogicalPosition<f64> {
+    fn pill(self, area: Area) -> Area {
         let across_x = area.x + self.along * (area.width - LENGTH);
         let across_y = area.y + self.along * (area.height - LENGTH);
         let (x, y) = match self.edge {
@@ -97,7 +116,55 @@ impl Spot {
             Edge::Left => (area.x + MARGIN, across_y),
             Edge::Right => (area.x + area.width - THICKNESS - MARGIN, across_y),
         };
-        LogicalPosition::new(x, y)
+        let (width, height) = match self.edge {
+            Edge::Top | Edge::Bottom => (LENGTH, THICKNESS),
+            Edge::Left | Edge::Right => (THICKNESS, LENGTH),
+        };
+        Area {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// The pill with room for the bubble, on the side facing the screen.
+    fn with_bubble(self, area: Area) -> Area {
+        let mut frame = self.pill(area);
+        match self.edge {
+            Edge::Top | Edge::Bottom => {
+                let centered = frame.x + (LENGTH - BUBBLE_WIDTH) / 2.0;
+                let last = area.x + area.width - BUBBLE_WIDTH;
+                frame.x = centered.min(last).max(area.x);
+                frame.width = BUBBLE_WIDTH;
+                frame.height += BUBBLE_HEIGHT;
+                if self.edge == Edge::Bottom {
+                    frame.y -= BUBBLE_HEIGHT;
+                }
+            }
+            Edge::Left | Edge::Right => {
+                frame.width += BUBBLE_WIDTH;
+                if self.edge == Edge::Right {
+                    frame.x -= BUBBLE_WIDTH;
+                }
+            }
+        }
+        frame
+    }
+
+    fn cross(self, area: Area) -> Area {
+        let mut cross = self.pill(area);
+        match self.edge {
+            Edge::Top | Edge::Bottom => {
+                cross.x += LENGTH - CROSS;
+                cross.width = CROSS;
+            }
+            Edge::Left | Edge::Right => {
+                cross.y += LENGTH - CROSS;
+                cross.height = CROSS;
+            }
+        }
+        cross
     }
 }
 
@@ -125,6 +192,8 @@ impl FromStr for Spot {
 pub struct Placement {
     file: PathBuf,
     spot: Mutex<Spot>,
+    /// The screen the pill is on, and whether there is room for the bubble.
+    shown: Mutex<Option<(Area, bool)>>,
 }
 
 impl Placement {
@@ -133,56 +202,131 @@ impl Placement {
         Self {
             file,
             spot: Mutex::new(saved.unwrap_or(Spot::DEFAULT)),
+            shown: Mutex::new(None),
         }
     }
 }
 
-pub fn show(app: &AppHandle, state: State) -> Result<()> {
-    let window = match app.get_webview_window(LABEL) {
-        Some(window) => window,
-        None => build(app)?,
+/// `text` is what has been said so far.
+pub fn show(app: &AppHandle, state: State, text: &str) -> Result<()> {
+    let placement = app.state::<Placement>();
+    let (screen, x, y) = pointer(app)?;
+    let spot = *placement.spot.lock().unwrap();
+    let roomy = !matches!(state, State::Idle);
+    let shown = *placement.shown.lock().unwrap();
+    let (area, window) = match (app.get_webview_window(LABEL), shown) {
+        (Some(window), Some((area, was_roomy))) if was_roomy == roomy => (area, window),
+        (window, _) => {
+            let frame = match roomy {
+                true => spot.with_bubble(screen),
+                false => spot.pill(screen),
+            };
+            let window = match window {
+                Some(window) => {
+                    place(&window, frame)?;
+                    window
+                }
+                None => build(app, frame)?,
+            };
+            #[cfg(target_os = "macos")]
+            window.show()?;
+            *placement.shown.lock().unwrap() = Some((screen, roomy));
+            (screen, window)
+        }
     };
-    window.set_ignore_cursor_events(!matches!(state, State::Idle))?;
-    window.emit_to(LABEL, "pill", state)?;
+    // Everything but the cross lets clicks through to the app underneath.
+    let clickable = !roomy || spot.cross(area).contains(x, y);
+    window.set_ignore_cursor_events(!clickable)?;
+    let offset = match (roomy, spot.edge) {
+        (true, Edge::Top | Edge::Bottom) => spot.pill(area).x - spot.with_bubble(area).x,
+        _ => 0.0,
+    };
+    send(&window, state, text, spot, offset)
+}
+
+fn send(window: &WebviewWindow, state: State, text: &str, spot: Spot, offset: f64) -> Result<()> {
+    let view = View {
+        state,
+        text: tail(text),
+        edge: spot.edge,
+        offset,
+    };
+    Ok(window.emit_to(LABEL, "pill", view)?)
+}
+
+/// The latest words, starting at a whole word.
+fn tail(text: &str) -> &str {
+    let Some((start, _)) = text.char_indices().rev().nth(MAX_TEXT) else {
+        return text;
+    };
+    text[start..].split_once(' ').map_or("", |(_, rest)| rest)
+}
+
+fn place(window: &WebviewWindow, frame: Area) -> Result<()> {
+    window.set_size(LogicalSize::new(frame.width, frame.height))?;
+    window.set_position(LogicalPosition::new(frame.x, frame.y))?;
     Ok(())
 }
 
 pub fn hide(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window(LABEL) {
-        let _ = window.destroy();
+    let Some(window) = app.get_webview_window(LABEL) else {
+        return;
+    };
+    *app.state::<Placement>().shown.lock().unwrap() = None;
+    // Keeping the window makes the pill appear at once next time. On Windows,
+    // showing a hidden window again could take the keyboard from another app.
+    #[cfg(target_os = "macos")]
+    {
+        let _ = window.hide();
+        // So the last words don't flash up next time.
+        let _ = send(&window, State::Starting, "", Spot::DEFAULT, 0.0);
     }
+    #[cfg(windows)]
+    let _ = window.destroy();
+}
+
+/// Builds the pill's window ahead of the first dictation.
+#[cfg(target_os = "macos")]
+pub fn prepare(app: &AppHandle) -> Result<()> {
+    let (screen, _, _) = pointer(app)?;
+    build(app, Spot::DEFAULT.pill(screen))?;
+    Ok(())
+}
+
+/// Which edge the pill is on, for its first drawing.
+#[tauri::command]
+pub fn pill_edge(placement: tauri::State<Placement>) -> Edge {
+    placement.spot.lock().unwrap().edge
 }
 
 /// Moves the pill with the pointer; `dropped` snaps it to the nearest edge.
 #[tauri::command]
-pub fn drag_pill(app: AppHandle, window: WebviewWindow, dropped: bool) -> Result<(), String> {
+pub fn drag_pill(app: AppHandle, window: WebviewWindow, dropped: bool) -> Result<Edge, String> {
     drag(&app, &window, dropped).map_err(|e| e.to_string())
 }
 
-fn drag(app: &AppHandle, window: &WebviewWindow, dropped: bool) -> Result<()> {
+fn drag(app: &AppHandle, window: &WebviewWindow, dropped: bool) -> Result<Edge> {
     let (area, x, y) = pointer(app)?;
     let spot = Spot::nearest(area, x, y);
-    let size = spot.size();
-    window.set_size(size)?;
+    let mut frame = spot.pill(area);
     if !dropped {
-        let centered = LogicalPosition::new(x - size.width / 2.0, y - size.height / 2.0);
-        return Ok(window.set_position(centered)?);
+        (frame.x, frame.y) = (x - frame.width / 2.0, y - frame.height / 2.0);
+        place(window, frame)?;
+        return Ok(spot.edge);
     }
-    window.set_position(spot.position(area))?;
+    place(window, frame)?;
     let placement = app.state::<Placement>();
     *placement.spot.lock().unwrap() = spot;
+    *placement.shown.lock().unwrap() = Some((area, false));
     fs::write(&placement.file, format!("{:?} {}", spot.edge, spot.along))?;
-    Ok(())
+    Ok(spot.edge)
 }
 
-fn build(app: &AppHandle) -> Result<WebviewWindow> {
-    let (area, _, _) = pointer(app)?;
-    let spot = *app.state::<Placement>().spot.lock().unwrap();
-    let (size, position) = (spot.size(), spot.position(area));
+fn build(app: &AppHandle, frame: Area) -> Result<WebviewWindow> {
     let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("overlay.html".into()))
         .title("Ekadanta pill")
-        .inner_size(size.width, size.height)
-        .position(position.x, position.y)
+        .inner_size(frame.width, frame.height)
+        .position(frame.x, frame.y)
         .decorations(false)
         .transparent(true)
         .shadow(false)
@@ -193,6 +337,7 @@ fn build(app: &AppHandle) -> Result<WebviewWindow> {
         .accept_first_mouse(true)
         .focusable(false)
         .focused(false)
+        .visible(cfg!(windows))
         .build()?;
     #[cfg(target_os = "macos")]
     float_over_full_screen_apps(&window)?;
@@ -226,6 +371,7 @@ fn pointer(app: &AppHandle) -> Result<(Area, f64, f64)> {
 
 #[cfg(target_os = "macos")]
 fn float_over_full_screen_apps(window: &WebviewWindow) -> Result<()> {
+    use objc2::runtime::NSObjectProtocol;
     use objc2_app_kit::{NSStatusWindowLevel, NSWindow, NSWindowCollectionBehavior};
     let handle = window.clone();
     window.run_on_main_thread(move || {
@@ -240,6 +386,14 @@ fn float_over_full_screen_apps(window: &WebviewWindow) -> Result<()> {
                 | NSWindowCollectionBehavior::FullScreenAuxiliary
                 | NSWindowCollectionBehavior::Stationary,
         );
+        // Clicking the cross must not take the keyboard from the active app.
+        // There is no public way to ask for this outside of a panel.
+        // SAFETY: the selector is checked first; it takes one BOOL.
+        unsafe {
+            if window.respondsToSelector(objc2::sel!(_setPreventsActivation:)) {
+                let _: () = objc2::msg_send![window, _setPreventsActivation: true];
+            }
+        }
     })?;
     Ok(())
 }
@@ -265,23 +419,42 @@ mod tests {
         ] {
             let spot = Spot::nearest(AREA, x, y);
             assert_eq!((spot.edge, spot.along), (edge, 0.5));
-            assert_eq!(spot.size().height > spot.size().width, upright);
+            let pill = spot.pill(AREA);
+            assert_eq!(pill.height > pill.width, upright);
         }
     }
 
     #[test]
     fn stays_on_screen_even_in_corners() {
+        let inside = |inner: Area, outer: Area| {
+            inner.x >= outer.x
+                && inner.y >= outer.y
+                && inner.x + inner.width <= outer.x + outer.width
+                && inner.y + inner.height <= outer.y + outer.height
+        };
         for (x, y) in [
             (100.0, 50.0),
             (1100.0, 850.0),
             (101.0, 849.0),
             (2000.0, -500.0),
+            (600.0, 80.0),
+            (1070.0, 450.0),
         ] {
             let spot = Spot::nearest(AREA, x, y);
-            let (at, size) = (spot.position(AREA), spot.size());
-            assert!(at.x >= AREA.x && at.x + size.width <= AREA.x + AREA.width);
-            assert!(at.y >= AREA.y && at.y + size.height <= AREA.y + AREA.height);
+            let (pill, roomy) = (spot.pill(AREA), spot.with_bubble(AREA));
+            assert!(inside(roomy, AREA), "{roomy:?}");
+            assert!(inside(pill, roomy), "the pill doesn't move");
+            assert!(inside(spot.cross(AREA), pill));
         }
+    }
+
+    #[test]
+    fn shows_the_latest_whole_words() {
+        assert_eq!(tail("short"), "short");
+        let long = "é word ".repeat(100);
+        let shown = tail(&long);
+        assert!(shown.starts_with("word") || shown.starts_with('é'));
+        assert!(shown.chars().count() <= MAX_TEXT && long.ends_with(shown));
     }
 
     #[test]

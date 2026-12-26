@@ -1,23 +1,37 @@
 html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; user-select: none; -webkit-user-select: none; }
-#pill {
-  box-sizing: border-box; width: 100%; height: 100%;
-  display: flex; align-items: center; justify-content: center; gap: 4px;
-  border-radius: 20px; border: 1px solid #ffffff2e; background: #1c1a19f0;
-}
+[hidden] { display: none !important; }
+body { display: flex; gap: 8px; align-items: center; font: 14px/1.4 system-ui, sans-serif; color: #fff; --offset: 0px; }
+#pill, #bubble { box-sizing: border-box; border: 1px solid #ffffff2e; background: #1c1a19f0; }
+#pill { flex: none; width: 132px; height: 40px; display: flex; align-items: center; border-radius: 20px; }
+#meter { flex: 1; align-self: stretch; display: flex; align-items: center; justify-content: center; gap: 4px; padding-left: 10px; }
 i { --level: .16; width: 4px; height: 24px; border-radius: 2px; background: #ff9a6b; transform: scaleY(var(--level)); transition: transform 90ms linear; }
-span { display: none; color: #fff; font: 13px system-ui, sans-serif; }
-.idle { cursor: grab; }
-.idle:active { cursor: grabbing; }
+span { display: none; font-size: 13px; white-space: nowrap; }
+#close { flex: none; width: 26px; height: 26px; margin-right: 6px; padding: 8px; box-sizing: border-box; border: 0; border-radius: 50%; background: transparent; }
+#close:hover { background: #ffffff2e; }
+#close svg { display: block; stroke: #ffffffb0; stroke-width: 1.6; stroke-linecap: round; }
+#close:hover svg { stroke: #fff; }
+.idle #meter { cursor: grab; }
+.idle #meter:active { cursor: grabbing; }
 .idle i, .starting i, .transcribing i { background: #ffffffb0; }
 .transcribing i { animation: wave 900ms ease-in-out infinite; }
 .nospeech i { display: none; }
 .nospeech span { display: block; }
 @keyframes wave { 50% { transform: scaleY(.45); } }
 @keyframes wave-x { 50% { transform: scaleX(.45); } }
-@media (orientation: portrait) {
-  #pill { flex-direction: column; }
-  i { width: 24px; height: 4px; transform: scaleX(var(--level)); }
-  .transcribing i { animation-name: wave-x; }
-  span { writing-mode: vertical-rl; }
-}
+
+#bubble { max-width: 332px; padding: 10px 14px; border-radius: 14px; }
+/* Three lines: the newest words stay in view, and older ones leave at the top. */
+#bubble div { max-height: 4.2em; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
+#text { margin: 0; overflow-wrap: anywhere; }
+
+[data-edge=top], [data-edge=bottom] { flex-direction: column; }
+[data-edge=top] #pill, [data-edge=bottom] #pill { align-self: flex-start; margin-left: var(--offset); }
+[data-edge=bottom] { flex-direction: column-reverse; }
+[data-edge=right] { flex-direction: row-reverse; }
+[data-edge=left] #pill, [data-edge=right] #pill { width: 40px; height: 132px; flex-direction: column; }
+[data-edge=left] #meter, [data-edge=right] #meter { flex-direction: column; align-self: auto; width: 100%; padding: 10px 0 0; }
+[data-edge=left] #close, [data-edge=right] #close { margin: 0 0 6px; }
+[data-edge=left] i, [data-edge=right] i { width: 24px; height: 4px; transform: scaleX(var(--level)); }
+[data-edge=left] .transcribing i, [data-edge=right] .transcribing i { animation-name: wave-x; }
+[data-edge=left] span, [data-edge=right] span { writing-mode: vertical-rl; }
 @media (prefers-reduced-motion: reduce) { .transcribing i { animation: none; } }

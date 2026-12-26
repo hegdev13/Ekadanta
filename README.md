@@ -6,7 +6,9 @@ Local speech to text for Mac and Windows. Dictate into any app, or transcribe a 
 
 ## Use it
 
-**Dictate:** hold **Ctrl+Shift+Space**, speak English, then let go. To press once to start and again to finish instead, change **Shortcut** in the Ekadanta window. A small pill appears; start talking when its bars turn orange. That can take a second or two with Bluetooth headphones. To move it, open Ekadanta from the menu bar or tray and drag the pill to any screen edge.
+**Dictate:** hold **Ctrl+Shift+Space**, speak English, then let go. To press once to start and again to finish instead, change **Shortcut** in the Ekadanta window. A small pill shows your words as you speak, and the finished text is typed into the active app without hesitations such as "um". The pill's cross cancels a dictation. To move the pill, open Ekadanta from the menu bar or tray and drag it to any screen edge.
+
+With Bluetooth headphones, dictation uses the computer's own microphone, which starts at once instead of after a second or two. Choose another under **Microphone** in the Ekadanta window.
 
 **Meetings:** open Ekadanta and press **Start meeting**. It transcribes your microphone ("Me") and the computer's sound ("Them"), and saves your notes and the transcript as Markdown in the `Ekadanta` folder in your home folder. Wear headphones, or the other side can appear twice. Tell people you're transcribing; in some places the law requires it.
 

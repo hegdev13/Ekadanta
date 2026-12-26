@@ -30,13 +30,16 @@
 
   <section>
     <h2>Dictate anywhere</h2>
-    <p>Press <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Space</kbd> and speak. Your words appear where you're typing. If the pill's bars are white, wait until they turn orange: Bluetooth microphones take a second or two to start.</p>
+    <p>Press <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Space</kbd> and speak. The pill shows your words as you talk, and they're typed into the active app when you finish.</p>
     <fieldset>
       <legend>Shortcut</legend>
       <label><input type="radio" name="mode" value="hold"> Hold to speak, let go to finish</label>
       <label><input type="radio" name="mode" value="toggle"> Press to start, press again to finish</label>
     </fieldset>
-    <p class="quiet">Drag the pill to any screen edge. It shows while you talk and while this window is open.</p>
+    <label for="microphone" class="heading">Microphone</label>
+    <select id="microphone"></select>
+    <p class="quiet">Automatic uses this computer's own microphone when Bluetooth headphones are connected, because it starts sooner. Meetings use your default microphone unless you choose one here.</p>
+    <p class="quiet">Drag the pill to any screen edge. Its cross cancels a dictation without typing, or hides the pill. Start speaking once the bars turn orange.</p>
   </section>
 </main>
 <script src="main.js"></script>

@@ -10,14 +10,17 @@ use sherpa_onnx::{
 use std::{
     ops::Range,
     path::{Path, PathBuf},
-    sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender},
-    time::Duration,
+    sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError},
+    time::{Duration, Instant},
 };
 
 pub const SAMPLE_RATE: i32 = 16_000;
 const UNLOAD_AFTER: Duration = Duration::from_secs(5 * 60);
 /// Clips longer than this are split at pauses; the model is built for short clips.
 const MAX_CLIP_SECONDS: usize = 15;
+const MAX_CLIP: usize = MAX_CLIP_SECONDS * SAMPLE_RATE as usize;
+/// Shortest wait between two readings of a dictation in progress.
+const MIN_REST: Duration = Duration::from_millis(250);
 /// Audio kept on each side of detected speech; the detector reacts slightly late.
 const PADDING: usize = SAMPLE_RATE as usize / 5;
 
@@ -30,35 +33,6 @@ pub struct Audio {
 }
 
 impl Audio {
-    /// Length and average loudness of each second, for the log.
-    pub fn describe(&self) -> String {
-        let levels: Vec<String> = self
-            .samples
-            .chunks(self.sample_rate as usize)
-            .map(|second| {
-                let power = second.iter().map(|s| s * s).sum::<f32>() / second.len() as f32;
-                format!("{:.0}", 10.0 * power.log10())
-            })
-            .collect();
-        format!(
-            "{:.1}s at {} Hz, dB per second [{}]",
-            self.seconds(),
-            self.sample_rate,
-            levels.join(" ")
-        )
-    }
-
-    pub fn seconds(&self) -> f32 {
-        self.samples.len() as f32 / self.sample_rate as f32
-    }
-
-    /// Adds audio that may have a different sample rate.
-    pub fn append(&mut self, next: Audio) -> Result<()> {
-        self.samples = to_16k(std::mem::take(self))?;
-        self.samples.extend(to_16k(next)?);
-        Ok(())
-    }
-
     /// True when there is no sound at all, not even noise. That means the
     /// system is withholding the microphone, not that the room is quiet.
     pub fn is_blocked(&self) -> bool {
@@ -66,9 +40,40 @@ impl Audio {
     }
 }
 
+/// Turns audio into 16 kHz, piece by piece. The rate may change along the way,
+/// as it does when the user switches to another device.
+#[derive(Default)]
+struct Converter(Option<LinearResampler>);
+
+impl Converter {
+    fn convert(&mut self, audio: Audio) -> Result<Vec<f32>> {
+        if audio.sample_rate == SAMPLE_RATE {
+            return Ok(audio.samples);
+        }
+        let resampler = match self.0.take() {
+            Some(r) if r.input_sample_rate() == audio.sample_rate => r,
+            _ => LinearResampler::create(audio.sample_rate, SAMPLE_RATE)
+                .context("unsupported sample rate")?,
+        };
+        let samples = resampler.resample(&audio.samples, false);
+        self.0 = Some(resampler);
+        Ok(samples)
+    }
+}
+
+/// Text for one stretch of the 16 kHz audio that was sent.
+struct Piece {
+    range: Range<usize>,
+    text: String,
+}
+
+type Reply = Result<Vec<Piece>>;
+
 enum Job {
     Preload,
-    Transcribe(Audio, Sender<Result<String>>),
+    /// Let go of the model for good, then reply.
+    Close(Sender<()>),
+    Transcribe(Vec<f32>, Sender<Reply>),
 }
 
 #[derive(Clone)]
@@ -88,9 +93,129 @@ impl Transcriber {
 
     /// Blocks until the text is ready. Returns an empty string if nobody spoke.
     pub fn transcribe(&self, audio: Audio) -> Result<String> {
+        Ok(join(
+            "",
+            &self.send(Converter::default().convert(audio)?).recv()??,
+        ))
+    }
+
+    /// Waits for the model to finish and go away. Quitting in the middle of its
+    /// work crashes.
+    pub fn close(&self) {
         let (tx, rx) = channel();
-        self.0.send(Job::Transcribe(audio, tx))?;
-        rx.recv()?
+        if self.0.send(Job::Close(tx)).is_ok() {
+            let _ = rx.recv();
+        }
+    }
+
+    fn send(&self, samples: Vec<f32>) -> Receiver<Reply> {
+        let (tx, rx) = channel();
+        // If the worker is gone, `rx` reports it.
+        let _ = self.0.send(Job::Transcribe(samples, tx));
+        rx
+    }
+}
+
+fn join(before: &str, pieces: &[Piece]) -> String {
+    let texts = pieces.iter().map(|p| p.text.as_str());
+    let all: Vec<&str> = [before]
+        .into_iter()
+        .chain(texts)
+        .filter(|t| !t.is_empty())
+        .collect();
+    all.join(" ")
+}
+
+/// A dictation in progress. The latest words are read again and again as more
+/// arrive, so they can still change; once there is too much to reread, the
+/// part before the last pause is settled and its sound dropped.
+pub struct Live {
+    transcriber: Transcriber,
+    converter: Converter,
+    settled: String,
+    /// Sound after the settled part, and the latest reading of it.
+    pending: Vec<f32>,
+    latest: String,
+    /// A reading in progress: its reply, how much it covers, when it began.
+    reading: Option<(Receiver<Reply>, usize, Instant)>,
+    read: usize,
+    next: Instant,
+}
+
+impl Live {
+    pub fn new(transcriber: Transcriber) -> Self {
+        transcriber.preload();
+        Self {
+            transcriber,
+            converter: Converter::default(),
+            settled: String::new(),
+            pending: Vec::new(),
+            latest: String::new(),
+            reading: None,
+            read: 0,
+            next: Instant::now(),
+        }
+    }
+
+    pub fn push(&mut self, audio: Audio) -> Result<()> {
+        self.pending.extend(self.converter.convert(audio)?);
+        Ok(())
+    }
+
+    /// The words so far. Never waits for the model.
+    pub fn text(&mut self) -> String {
+        if let Some((reply, length, began)) = &self.reading {
+            let (length, took) = (*length, began.elapsed());
+            match reply.try_recv() {
+                Err(TryRecvError::Empty) => {}
+                reply => {
+                    if let Ok(Ok(pieces)) = reply {
+                        self.accept(pieces, length);
+                    }
+                    self.reading = None;
+                    // Rest longer than the work took, to go easy on the battery.
+                    self.next = Instant::now() + (took * 3).max(MIN_REST);
+                }
+            }
+        }
+        if self.reading.is_none()
+            && Instant::now() >= self.next
+            && self.pending.len() > self.read + SAMPLE_RATE as usize / 4
+        {
+            self.read = self.pending.len();
+            let reply = self.transcriber.send(self.pending.clone());
+            self.reading = Some((reply, self.read, Instant::now()));
+        }
+        format!("{} {}", self.settled, self.latest)
+            .trim()
+            .to_string()
+    }
+
+    /// Takes in a reading of the first `length` pending samples.
+    fn accept(&mut self, mut pieces: Vec<Piece>, length: usize) {
+        let mut done = 0;
+        if length > MAX_CLIP {
+            let quiet_since = pieces.last().map_or(0, |p| p.range.end);
+            if length - quiet_since > 2 * SAMPLE_RATE as usize {
+                // Nobody has spoken for a while, so nothing here will change.
+                self.settled = join(&self.settled, &pieces);
+                pieces.clear();
+                done = length - SAMPLE_RATE as usize;
+            } else if let Some(last) = pieces.pop() {
+                self.settled = join(&self.settled, &pieces);
+                done = last.range.start;
+                pieces = vec![last];
+            }
+        }
+        self.pending.drain(..done);
+        self.read -= done;
+        self.latest = join("", &pieces);
+    }
+
+    /// Blocks until everything is transcribed.
+    pub fn finish(self) -> Result<String> {
+        let pieces = self.transcriber.send(self.pending).recv()??;
+        Ok(join(&self.settled, &pieces))
     }
 }
 
@@ -105,14 +230,20 @@ fn worker(model_dir: PathBuf, jobs: Receiver<Job>) {
             }
             Err(RecvTimeoutError::Disconnected) => return,
         };
+        if let Job::Close(reply) = job {
+            drop(engine);
+            let _ = reply.send(());
+            return;
+        }
         let loaded = match engine.take() {
             Some(e) => Ok(e),
             None => Engine::load(&model_dir),
         };
         match (job, loaded) {
+            (Job::Close(_), _) => unreachable!("handled above"),
             (Job::Preload, loaded) => engine = loaded.ok(),
-            (Job::Transcribe(audio, reply), Ok(e)) => {
-                let _ = reply.send(e.transcribe(audio));
+            (Job::Transcribe(samples, reply), Ok(e)) => {
+                let _ = reply.send(e.transcribe(&samples));
                 engine = Some(e);
             }
             (Job::Transcribe(_, reply), Err(e)) => {
@@ -151,7 +282,7 @@ pub struct Clip {
 /// long it runs.
 pub struct Splitter {
     vad: VoiceActivityDetector,
-    resampler: Option<LinearResampler>,
+    converter: Converter,
     /// Recent 16 kHz audio, so clips can include padding.
     recent: Vec<f32>,
     /// Total samples received, and how many of those the detector has seen.
@@ -164,7 +295,7 @@ impl Splitter {
         Ok(Self {
             // One second short of the limit, which leaves room for padding.
             vad: voice_detector(model_dir, MAX_CLIP_SECONDS - 1)?,
-            resampler: None,
+            converter: Converter::default(),
             recent: Vec::new(),
             received: 0,
             checked: 0,
@@ -180,18 +311,7 @@ impl Splitter {
         // the last sound. The slack absorbs ordinary delivery delays.
         let seconds = audio.samples.len() as f32 / audio.sample_rate as f32;
         let mut clips = self.fill_silence(now - seconds - 0.25);
-        if audio.sample_rate == SAMPLE_RATE {
-            clips.extend(self.push_16k(&audio.samples));
-            return Ok(clips);
-        }
-        // The rate changes when the user switches to another device.
-        let resampler = match self.resampler.take() {
-            Some(r) if r.input_sample_rate() == audio.sample_rate => r,
-            _ => LinearResampler::create(audio.sample_rate, SAMPLE_RATE)
-                .context("unsupported sample rate")?,
-        };
-        let samples = resampler.resample(&audio.samples, false);
-        self.resampler = Some(resampler);
+        let samples = self.converter.convert(audio)?;
         clips.extend(self.push_16k(&samples));
         Ok(clips)
     }
@@ -269,21 +389,18 @@ impl Engine {
         })
     }
 
-    fn transcribe(&self, audio: Audio) -> Result<String> {
-        let samples = to_16k(audio)?;
-        let speech = self.find_speech(&samples);
+    /// Returns nothing if nobody spoke.
+    fn transcribe(&self, samples: &[f32]) -> Reply {
+        let piece = |range: Range<usize>| {
+            let text = self.recognize(&samples[range.clone()])?;
+            Ok(Piece { range, text })
+        };
+        let speech = self.find_speech(samples);
         // Short clips go in whole, so nothing at the edges can be lost.
-        if speech.is_empty() {
-            return Ok(String::new());
+        if !speech.is_empty() && samples.len() <= MAX_CLIP {
+            return Ok(vec![piece(0..samples.len())?]);
         }
-        if samples.len() <= MAX_CLIP_SECONDS * SAMPLE_RATE as usize {
-            return self.recognize(&samples);
-        }
-        let parts: Vec<String> = speech
-            .iter()
-            .map(|range| self.recognize(&samples[range.clone()]))
-            .collect::<Result<_>>()?;
-        Ok(parts.join(" ").trim().to_string())
+        group(speech).into_iter().map(piece).collect()
     }
 
     fn find_speech(&self, samples: &[f32]) -> Vec<Range<usize>> {
@@ -317,22 +434,17 @@ impl Engine {
     }
 }
 
-impl Default for Audio {
-    fn default() -> Self {
-        Self {
-            samples: Vec::new(),
-            sample_rate: SAMPLE_RATE,
+/// Joins neighbouring stretches of speech up to the longest clip allowed: the
+/// model does better with whole sentences than with fragments.
+fn group(ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    let mut groups: Vec<Range<usize>> = Vec::new();
+    for range in ranges {
+        match groups.last_mut() {
+            Some(last) if range.end - last.start <= MAX_CLIP => last.end = range.end,
+            _ => groups.push(range),
         }
     }
-}
-
-fn to_16k(audio: Audio) -> Result<Vec<f32>> {
-    if audio.sample_rate == SAMPLE_RATE {
-        return Ok(audio.samples);
-    }
-    let resampler = LinearResampler::create(audio.sample_rate, SAMPLE_RATE)
-        .context("unsupported microphone sample rate")?;
-    Ok(resampler.resample(&audio.samples, true))
+    groups
 }
 
 #[cfg(test)]
@@ -397,19 +509,121 @@ pub mod tests {
     }
 
     #[test]
-    fn joins_audio_when_the_microphone_changes_rate() {
-        let mut audio = Audio::default();
-        for sample_rate in [48_000, 16_000] {
-            let samples = vec![0.1; sample_rate as usize];
-            audio
-                .append(Audio {
+    fn keeps_time_when_the_microphone_changes_rate() {
+        let mut converter = Converter::default();
+        let mut total = 0;
+        for sample_rate in [48_000, 16_000, 44_100] {
+            for _ in 0..10 {
+                let samples = vec![0.1; sample_rate as usize / 10];
+                let audio = Audio {
                     samples,
                     sample_rate,
-                })
-                .unwrap();
+                };
+                total += converter.convert(audio).unwrap().len();
+            }
         }
-        assert_eq!(audio.sample_rate, SAMPLE_RATE);
-        assert!((audio.seconds() - 2.0).abs() < 0.01);
+        assert!((total as f32 / 48_000.0 - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn groups_speech_into_clips_that_fit() {
+        let s = SAMPLE_RATE as usize;
+        let ranges = vec![0..4 * s, 5 * s..9 * s, 10 * s..16 * s, 17 * s..32 * s];
+        assert_eq!(group(ranges), [0..9 * s, 10 * s..16 * s, 17 * s..32 * s]);
+        assert!(group(Vec::new()).is_empty());
+    }
+
+    /// Speaks for longer than one clip, in real time, as a microphone would.
+    #[test]
+    fn shows_words_while_speaking_and_settles_old_ones() {
+        let transcriber = Transcriber::new(model_dir().into());
+        transcriber
+            .transcribe(speak("warm", 16_000, "Hello."))
+            .unwrap(); // load the model
+        let sentences = "I think we should move the launch to next Thursday. The design review \
+                         is not finished yet. Please ask the finance team about the budget. \
+                         After that, send everyone a short summary of what we decided today. \
+                         The customers would like an answer before the end of the week, \
+                         and they also asked for a new price list. \
+                         Finally, book the large room on the second floor for Tuesday morning.";
+        let audio = speak("live", 48_000, sentences);
+        let seconds = audio.samples.len() as f32 / 48_000.0;
+        assert!(seconds > MAX_CLIP_SECONDS as f32, "{seconds}");
+        let mut live = Live::new(transcriber);
+        let mut first = None;
+        let began = Instant::now();
+        for chunk in audio.samples.chunks(48_000 / 14) {
+            let samples = chunk.to_vec();
+            live.push(Audio {
+                samples,
+                sample_rate: 48_000,
+            })
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(70));
+            if !live.text().is_empty() && first.is_none() {
+                first = Some(began.elapsed());
+            }
+        }
+        println!(
+            "{seconds:.1}s, first words after {first:?}; settled: {:?}",
+            live.settled
+        );
+        assert!(first.is_some(), "words appear before the speech ends");
+        while live.settled.is_empty() && began.elapsed() < Duration::from_secs(90) {
+            live.text();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(live.settled.contains("Thursday"));
+        assert!(live.pending.len() <= MAX_CLIP + 2 * SAMPLE_RATE as usize);
+        let stopped = Instant::now();
+        let text = live.finish().unwrap();
+        println!("{seconds:.1}s finished in {:?}: {text}", stopped.elapsed());
+        for word in [
+            "launch",
+            "Thursday",
+            "design",
+            "finance",
+            "summary",
+            "customers",
+            "week",
+        ] {
+            assert_eq!(text.matches(word).count(), 1, "{word:?} in {text:?}");
+        }
+    }
+
+    #[test]
+    fn closing_waits_for_the_model() {
+        let transcriber = Transcriber::new(model_dir().into());
+        let reply = transcriber.send(speak("close", 16_000, "Nearly done.").samples);
+        transcriber.close();
+        assert!(reply.try_recv().unwrap().is_ok(), "the work was finished");
+        assert!(transcriber
+            .transcribe(speak("late", 16_000, "Hi."))
+            .is_err());
+        transcriber.close(); // must not hang
+    }
+
+    #[test]
+    fn forgets_long_silences() {
+        let transcriber = Transcriber::new(model_dir().into());
+        let mut live = Live::new(transcriber.clone());
+        live.push(speak("before", 16_000, "The meeting is on Monday."))
+            .unwrap();
+        live.pending
+            .extend(vec![0.0; MAX_CLIP + SAMPLE_RATE as usize]);
+        let began = Instant::now();
+        while live.settled.is_empty() && began.elapsed() < Duration::from_secs(60) {
+            live.text();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(live.pending.len(), SAMPLE_RATE as usize);
+        live.push(speak("after", 16_000, "The report is due on Friday."))
+            .unwrap();
+        let text = live.finish().unwrap();
+        assert!(
+            text.contains("Monday") && text.contains("Friday"),
+            "{text:?}"
+        );
     }
 
     #[test]
@@ -421,7 +635,8 @@ pub mod tests {
         let run = |audio: Audio| {
             let seconds = audio.samples.len() as f32 / audio.sample_rate as f32;
             let start = Instant::now();
-            let text = engine.transcribe(audio).unwrap();
+            let samples = Converter::default().convert(audio).unwrap();
+            let text = join("", &engine.transcribe(&samples).unwrap());
             println!("{seconds:.1}s of audio in {:?}: {text}", start.elapsed());
             text.to_lowercase()
         };

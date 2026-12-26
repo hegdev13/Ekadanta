@@ -5,9 +5,11 @@ mod dictation;
 mod meeting;
 mod model;
 mod overlay;
+mod tidy;
 mod transcribe;
 
-use dictation::{ModeSetting, Shortcut};
+use audio::MicrophoneSetting;
+use dictation::{Event, Events, ModeSetting};
 use meeting::Meetings;
 use overlay::Placement;
 use serde::Serialize;
@@ -101,7 +103,7 @@ impl App for AppHandle {
     fn rest_pill(&self) {
         if self.get_webview_window("main").is_none() {
             overlay::hide(self);
-        } else if let Err(e) = overlay::show(self, overlay::State::Idle) {
+        } else if let Err(e) = overlay::show(self, overlay::State::Idle, "") {
             eprintln!("pill: {e}");
         }
     }
@@ -184,22 +186,25 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     ));
     app.manage(Placement::load(data_dir.join("pill")));
     app.manage(ModeSetting::load(data_dir.join("dictation-mode")));
+    app.manage(MicrophoneSetting::load(data_dir.join("microphone")));
 
+    let closing = transcriber.clone();
     let open = MenuItem::with_id(app, "open", "Open Ekadanta", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     TrayIconBuilder::with_id(TRAY)
         .icon_templated(IDLE)
         .tooltip("Ekadanta")
         .menu(&Menu::with_items(app, &[&open, &quit])?)
-        .on_menu_event(|app, event| match event.id().as_ref() {
+        .on_menu_event(move |app, event| match event.id().as_ref() {
             "open" => app.show_window(),
             "quit" => {
                 // Finishing a meeting can take a moment; keep the interface alive.
-                let app = app.clone();
+                let (app, transcriber) = (app.clone(), closing.clone());
                 thread::spawn(move || {
                     if let Err(e) = meeting::stop(&app) {
                         eprintln!("meeting: {e}");
                     }
+                    transcriber.close();
                     app.exit(0);
                 });
             }
@@ -208,6 +213,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .build(app)?;
 
     let events = dictation::start(handle.clone(), transcriber);
+    app.manage(Events(Mutex::new(events.clone())));
     let shortcut = tauri_plugin_global_shortcut::Shortcut::new(
         Some(Modifiers::CONTROL | Modifiers::SHIFT),
         Code::Space,
@@ -216,14 +222,24 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .global_shortcut()
         .on_shortcut(shortcut, move |_, _, event| {
             let _ = events.send(match event.state {
-                ShortcutState::Pressed => Shortcut::Pressed,
-                ShortcutState::Released => Shortcut::Released,
+                ShortcutState::Pressed => Event::Pressed,
+                ShortcutState::Released => Event::Released,
             });
         });
     if let Err(e) = registered {
         handle.report_error(&anyhow::anyhow!(
             "Another app is already using Ctrl+Shift+Space ({e})"
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let app = handle.clone();
+        thread::spawn(move || {
+            if let Err(e) = overlay::prepare(&app) {
+                eprintln!("pill: {e:#}");
+            }
+        });
     }
 
     if !handle.model_ready() {
@@ -239,7 +255,11 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             status,
             retry_install,
+            audio::microphones,
+            audio::set_microphone,
             overlay::drag_pill,
+            overlay::pill_edge,
+            dictation::dismiss_pill,
             dictation::dictation_mode,
             dictation::set_dictation_mode,
             meeting::start_meeting,

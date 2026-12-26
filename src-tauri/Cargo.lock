@@ -1086,6 +1086,7 @@ dependencies = [
  "chrono",
  "cpal",
  "enigo",
+ "objc2",
  "objc2-app-kit",
  "serde",
  "sha2 0.10.9",
