@@ -8,7 +8,7 @@ i { --level: .16; width: 4px; height: 24px; border-radius: 2px; background: #ff9
 span { display: none; color: #fff; font: 13px system-ui, sans-serif; }
 .idle { cursor: grab; }
 .idle:active { cursor: grabbing; }
-.idle i, .transcribing i { background: #ffffffb0; }
+.idle i, .starting i, .transcribing i { background: #ffffffb0; }
 .transcribing i { animation: wave 900ms ease-in-out infinite; }
 .nospeech i { display: none; }
 .nospeech span { display: block; }

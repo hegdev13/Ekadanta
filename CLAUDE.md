@@ -36,5 +36,6 @@ To see diagnostics from the real app, start it with `open --stderr /tmp/ekadanta
 - Mac builds use the hardened runtime. Without `Entitlements.plist`, macOS silently feeds the app zeros instead of microphone audio and may never ask for permission.
 - Creating a window inside an event handler can deadlock on Windows, so `show_window` uses its own thread.
 - macOS also sends silence, not an error, when computer-audio recording is denied. Windows sends nothing at all while the computer is quiet.
+- Bluetooth microphones send pure silence for a second or more after opening, and can change sample rate. Speech labelled 44.1 or 48 kHz that is really 16 kHz sounds loud but is never recognised, so `Recording::is_stale` also checks the rate.
 - Local Mac builds are ad-hoc signed, so macOS may ask for permissions again after a rebuild.
 - Don't generate speech samples with several `say` processes at once: some voices come out damaged and look like model errors.

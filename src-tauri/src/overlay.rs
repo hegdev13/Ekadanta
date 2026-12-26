@@ -20,6 +20,8 @@ const MARGIN: f64 = 16.0;
 pub enum State {
     /// Shown with the Ekadanta window, ready to be dragged.
     Idle,
+    /// The microphone is waking up; speech would be missed.
+    Starting,
     /// Microphone level from 0 to 1.
     Listening(f32),
     Transcribing,

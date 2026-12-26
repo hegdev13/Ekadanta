@@ -29,6 +29,14 @@ impl Source {
                 .context("no speakers or headphones found"),
         }
     }
+
+    /// Opening an output device as an input records what it plays.
+    fn config(self, device: &Device) -> Result<SupportedStreamConfig> {
+        Ok(match self {
+            Source::Microphone => device.default_input_config()?,
+            Source::Computer => device.default_output_config()?,
+        })
+    }
 }
 
 pub struct Recording {
@@ -43,11 +51,7 @@ pub struct Recording {
 impl Recording {
     pub fn start(source: Source) -> Result<Self> {
         let device = source.device()?;
-        // Opening an output device as an input records what it plays.
-        let config = match source {
-            Source::Microphone => device.default_input_config()?,
-            Source::Computer => device.default_output_config()?,
-        };
+        let config = source.config(&device)?;
         let sample_rate = config.sample_rate() as i32;
         let samples = Arc::new(Mutex::new(Vec::new()));
         let failed = Arc::new(AtomicBool::new(false));
@@ -69,10 +73,29 @@ impl Recording {
         })
     }
 
-    /// True once the device failed or the user switched to another one.
+    /// True once the device failed, the user switched to another one, or its
+    /// sample rate changed, as Bluetooth headsets do when their microphone
+    /// starts. Speech labelled with the wrong rate is not recognised.
     pub fn is_stale(&self) -> bool {
-        let current = self.source.device().ok().and_then(|d| d.id().ok());
-        self.failed.load(Ordering::Relaxed) || current != self.device
+        let Ok(device) = self.source.device() else {
+            return true;
+        };
+        let rate = self.source.config(&device).map(|c| c.sample_rate() as i32);
+        self.failed.load(Ordering::Relaxed)
+            || device.id().ok() != self.device
+            || rate.is_ok_and(|rate| rate != self.sample_rate)
+    }
+
+    /// True while sound is arriving. Bluetooth microphones send pure silence
+    /// for a second or more while they connect.
+    pub fn is_live(&self) -> bool {
+        self.recent(&self.samples.lock().unwrap())
+            .iter()
+            .any(|s| *s != 0.0)
+    }
+
+    fn recent<'a>(&self, samples: &'a [f32]) -> &'a [f32] {
+        &samples[samples.len().saturating_sub(self.sample_rate as usize / 15)..]
     }
 
     /// Returns what was recorded since the last call, and keeps recording.
@@ -85,9 +108,7 @@ impl Recording {
 
     /// Loudness of the last moment of audio, from 0 to 1.
     pub fn level(&self) -> f32 {
-        let samples = self.samples.lock().unwrap();
-        let recent = &samples[samples.len().saturating_sub(self.sample_rate as usize / 15)..];
-        loudness(recent)
+        loudness(self.recent(&self.samples.lock().unwrap()))
     }
 
     pub fn stop(self) -> Audio {

@@ -42,10 +42,21 @@ impl Audio {
             .collect();
         format!(
             "{:.1}s at {} Hz, dB per second [{}]",
-            self.samples.len() as f32 / self.sample_rate as f32,
+            self.seconds(),
             self.sample_rate,
             levels.join(" ")
         )
+    }
+
+    pub fn seconds(&self) -> f32 {
+        self.samples.len() as f32 / self.sample_rate as f32
+    }
+
+    /// Adds audio that may have a different sample rate.
+    pub fn append(&mut self, next: Audio) -> Result<()> {
+        self.samples = to_16k(std::mem::take(self))?;
+        self.samples.extend(to_16k(next)?);
+        Ok(())
     }
 
     /// True when there is no sound at all, not even noise. That means the
@@ -304,6 +315,15 @@ impl Engine {
     }
 }
 
+impl Default for Audio {
+    fn default() -> Self {
+        Self {
+            samples: Vec::new(),
+            sample_rate: SAMPLE_RATE,
+        }
+    }
+}
+
 fn to_16k(audio: Audio) -> Result<Vec<f32>> {
     if audio.sample_rate == SAMPLE_RATE {
         return Ok(audio.samples);
@@ -372,6 +392,22 @@ pub mod tests {
             samples: wave.samples().to_vec(),
             sample_rate: wave.sample_rate(),
         }
+    }
+
+    #[test]
+    fn joins_audio_when_the_microphone_changes_rate() {
+        let mut audio = Audio::default();
+        for sample_rate in [48_000, 16_000] {
+            let samples = vec![0.1; sample_rate as usize];
+            audio
+                .append(Audio {
+                    samples,
+                    sample_rate,
+                })
+                .unwrap();
+        }
+        assert_eq!(audio.sample_rate, SAMPLE_RATE);
+        assert!((audio.seconds() - 2.0).abs() < 0.01);
     }
 
     #[test]

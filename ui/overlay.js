@@ -1,7 +1,7 @@
 const pill = document.getElementById("pill");
 const bars = [...pill.querySelectorAll("i")];
 const levels = bars.map(() => 0);
-const labels = { idle: "Ekadanta", listening: "Listening", transcribing: "Transcribing", nospeech: "No speech heard" };
+const labels = { idle: "Ekadanta", starting: "Wait", listening: "Listening", transcribing: "Transcribing", nospeech: "No speech heard" };
 bars.forEach((bar, i) => (bar.style.animationDelay = `${i * 70}ms`));
 
 window.__TAURI__.event.listen("pill", ({ payload: { state, level } }) => {

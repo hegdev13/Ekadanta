@@ -4,7 +4,7 @@
 use crate::{
     audio::{Recording, Source},
     overlay::{self, State},
-    transcribe::Transcriber,
+    transcribe::{Audio, Transcriber},
     App, Status,
 };
 use anyhow::Result;
@@ -78,6 +78,10 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Shortcut> {
     let (tx, rx) = channel();
     thread::spawn(move || {
         let mut recording: Option<Recording> = None;
+        // Sound from before the microphone was reopened.
+        let mut earlier = Audio::default();
+        // Whether the microphone has started sending sound.
+        let mut live = false;
         // Whether the press that started the recording has been let go.
         let mut let_go = false;
         loop {
@@ -85,7 +89,21 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Shortcut> {
             let event = match &recording {
                 Some(r) => match rx.recv_timeout(LEVEL_INTERVAL) {
                     Err(RecvTimeoutError::Timeout) => {
-                        let _ = overlay::show(&app, State::Listening(r.level()));
+                        live |= r.is_live();
+                        let state = match live {
+                            true => State::Listening(r.level()),
+                            false => State::Starting,
+                        };
+                        let _ = overlay::show(&app, state);
+                        // Until reopening works, keep what there is.
+                        if r.is_stale() {
+                            if let Ok(new) = Recording::start(Source::Microphone) {
+                                eprintln!("dictation: microphone changed, reopened");
+                                if let Some(old) = recording.replace(new) {
+                                    keep(&mut earlier, old.stop());
+                                }
+                            }
+                        }
                         continue;
                     }
                     event => event.ok(),
@@ -105,11 +123,11 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Shortcut> {
                     match Recording::start(Source::Microphone) {
                         Ok(r) => {
                             recording = Some(r);
-                            let_go = false;
+                            (let_go, live) = (false, false);
                             app.set_status(Status::Ready); // clears an earlier error
                             app.set_recording(true);
                             // Dictation still works without the indicator.
-                            if let Err(e) = overlay::show(&app, State::Listening(0.0)) {
+                            if let Err(e) = overlay::show(&app, State::Starting) {
                                 eprintln!("overlay: {e}");
                             }
                         }
@@ -124,11 +142,14 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Shortcut> {
                         continue;
                     }
                     let Some(r) = recording.take() else { continue };
-                    let audio = r.stop();
+                    let latest = r.stop();
                     app.set_recording(false);
                     // Never log the words themselves.
-                    let heard = audio.describe();
-                    if audio.is_blocked() {
+                    let heard = latest.describe();
+                    let mut audio = std::mem::take(&mut earlier);
+                    keep(&mut audio, latest);
+                    // A quick press can end before the microphone wakes up.
+                    if audio.is_blocked() && audio.seconds() > 3.0 {
                         eprintln!("dictation: {heard}, no sound at all");
                         app.rest_pill();
                         app.report_error(&anyhow::anyhow!(MICROPHONE_BLOCKED));
@@ -159,6 +180,12 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Shortcut> {
         }
     });
     tx
+}
+
+fn keep(audio: &mut Audio, next: Audio) {
+    if let Err(e) = audio.append(next) {
+        eprintln!("dictation: {e:#}");
+    }
 }
 
 /// Types into the active app. The clipboard is left alone, because macOS asks
