@@ -1,4 +1,5 @@
-//! Hold the shortcut, speak, release: the text is pasted into the active app.
+//! Hold the shortcut, speak, release: the text is typed into the active app.
+//! Or, in toggle mode, press it once to start and again to stop.
 
 use crate::{
     audio::{Recording, Source},
@@ -6,15 +7,21 @@ use crate::{
     transcribe::Transcriber,
     App, Status,
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use arboard::Clipboard;
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+use serde::{Deserialize, Serialize};
 use std::{
-    sync::mpsc::{channel, RecvTimeoutError, Sender},
+    fs,
+    path::PathBuf,
+    sync::{
+        mpsc::{channel, RecvTimeoutError, Sender},
+        Mutex,
+    },
     thread,
     time::Duration,
 };
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager, State as Managed};
 
 const LEVEL_INTERVAL: Duration = Duration::from_millis(70);
 
@@ -27,6 +34,40 @@ pub const MICROPHONE_BLOCKED: &str =
     "No sound is reaching Ekadanta. Check that your microphone isn't \
      muted, and allow it in Settings > Privacy & security > Microphone";
 
+#[cfg(target_os = "macos")]
+const TYPING_BLOCKED: &str = "Your text is on the clipboard. To let Ekadanta type for you, \
+     allow it in System Settings > Privacy & Security > Accessibility";
+#[cfg(windows)]
+const TYPING_BLOCKED: &str = "Ekadanta couldn't type here. Your text is on the clipboard";
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Listen while the shortcut is held.
+    Hold,
+    /// Press once to start and again to stop.
+    Toggle,
+}
+
+/// The chosen mode, remembered between launches.
+pub struct ModeSetting {
+    file: PathBuf,
+    mode: Mutex<Mode>,
+}
+
+impl ModeSetting {
+    pub fn load(file: PathBuf) -> Self {
+        let mode = match fs::read_to_string(&file).as_deref() {
+            Ok("Toggle") => Mode::Toggle,
+            _ => Mode::Hold,
+        };
+        Self {
+            file,
+            mode: Mutex::new(mode),
+        }
+    }
+}
+
 pub enum Shortcut {
     Pressed,
     Released,
@@ -37,6 +78,8 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Shortcut> {
     let (tx, rx) = channel();
     thread::spawn(move || {
         let mut recording: Option<Recording> = None;
+        // Whether the press that started the recording has been let go.
+        let mut let_go = false;
         loop {
             // While recording, wake up regularly to move the level bars.
             let event = match &recording {
@@ -62,6 +105,7 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Shortcut> {
                     match Recording::start(Source::Microphone) {
                         Ok(r) => {
                             recording = Some(r);
+                            let_go = false;
                             app.set_status(Status::Ready); // clears an earlier error
                             app.set_recording(true);
                             // Dictation still works without the indicator.
@@ -73,6 +117,12 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Shortcut> {
                     }
                 }
                 Shortcut::Released => {
+                    // Toggling stops on the second release, not the second
+                    // press, so the keys are up before any text is typed.
+                    let mode = *app.state::<ModeSetting>().mode.lock().unwrap();
+                    if mode == Mode::Toggle && !std::mem::replace(&mut let_go, true) {
+                        continue;
+                    }
                     let Some(r) = recording.take() else { continue };
                     let audio = r.stop();
                     app.set_recording(false);
@@ -99,7 +149,7 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Shortcut> {
                         if text.is_empty() {
                             return Ok(());
                         }
-                        paste(&app, text)
+                        insert(&app, text)
                     });
                     if let Err(e) = result {
                         app.report_error(&e);
@@ -111,45 +161,55 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Shortcut> {
     tx
 }
 
-/// Pastes through the clipboard, then puts the previous clipboard text back.
-/// If pasting isn't allowed yet, the text stays on the clipboard.
-fn paste(app: &AppHandle, text: String) -> Result<()> {
-    let mut clipboard = Clipboard::new()?;
-    let previous = clipboard.get_text().ok();
-    clipboard.set_text(&text)?;
-
+/// Types into the active app. The clipboard is left alone, because macOS asks
+/// for permission before an app may read it. If typing isn't allowed yet, the
+/// text goes to the clipboard instead.
+fn insert(app: &AppHandle, text: String) -> Result<()> {
     // macOS only allows keyboard layout lookups on the main thread.
     let (tx, rx) = channel();
+    let typed = text.clone();
     app.run_on_main_thread(move || {
-        let _ = tx.send(press_paste());
+        let _ = tx.send(type_text(&typed));
     })?;
-    rx.recv()?.context(
-        "Your text is on the clipboard. To let Ekadanta paste for you, allow it in \
-         System Settings > Privacy & Security > Accessibility",
-    )?;
-
-    // Give the app time to read the clipboard before restoring it.
-    thread::sleep(Duration::from_millis(400));
-    if let Some(previous) = previous {
-        if clipboard.get_text().is_ok_and(|now| now == text) {
-            clipboard.set_text(previous)?;
-        }
+    if let Err(e) = rx.recv()? {
+        Clipboard::new()?.set_text(text)?;
+        return Err(e.context(TYPING_BLOCKED));
     }
     Ok(())
 }
 
-fn press_paste() -> Result<()> {
-    #[cfg(target_os = "macos")]
-    let (modifier, v) = (Key::Meta, Key::Unicode('v'));
-    #[cfg(windows)]
-    let (modifier, v) = (Key::Control, Key::V);
-
+fn type_text(text: &str) -> Result<()> {
     let mut enigo = Enigo::new(&Settings::default())?;
     // The shortcut's own keys may still be down.
     enigo.key(Key::Shift, Direction::Release)?;
     enigo.key(Key::Control, Direction::Release)?;
-    enigo.key(modifier, Direction::Press)?;
-    let pasted = enigo.key(v, Direction::Click);
-    enigo.key(modifier, Direction::Release)?;
-    Ok(pasted?)
+    Ok(enigo.text(text)?)
+}
+
+#[tauri::command]
+pub fn dictation_mode(setting: Managed<ModeSetting>) -> Mode {
+    *setting.mode.lock().unwrap()
+}
+
+#[tauri::command]
+pub fn set_dictation_mode(setting: Managed<ModeSetting>, mode: Mode) -> Result<(), String> {
+    *setting.mode.lock().unwrap() = mode;
+    fs::write(&setting.file, format!("{mode:?}")).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remembers_the_mode() {
+        let file = std::env::temp_dir().join(format!("ekadanta-mode-{}", std::process::id()));
+        let load = || *ModeSetting::load(file.clone()).mode.lock().unwrap();
+        assert_eq!(load(), Mode::Hold, "the default");
+        for mode in [Mode::Toggle, Mode::Hold] {
+            fs::write(&file, format!("{mode:?}")).unwrap();
+            assert_eq!(load(), mode);
+        }
+        fs::remove_file(&file).unwrap();
+    }
 }

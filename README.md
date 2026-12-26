@@ -6,13 +6,23 @@ Local speech to text for Mac and Windows. Dictate into any app, or transcribe a 
 
 ## Use it
 
-**Dictate:** hold **Ctrl+Shift+Space**, speak English, then let go. A small pill shows that Ekadanta is listening. To move it, open Ekadanta from the menu bar or tray and drag the pill to any screen edge.
+**Dictate:** hold **Ctrl+Shift+Space**, speak English, then let go. To press once to start and again to finish instead, change **Shortcut** in the Ekadanta window. A small pill shows that Ekadanta is listening. To move it, open Ekadanta from the menu bar or tray and drag the pill to any screen edge.
 
 **Meetings:** open Ekadanta and press **Start meeting**. It transcribes your microphone ("Me") and the computer's sound ("Them"), and saves your notes and the transcript as Markdown in the `Ekadanta` folder in your home folder. Wear headphones, or the other side can appear twice. Tell people you're transcribing; in some places the law requires it.
 
 - The first launch downloads the speech model (111 MB). After that, Ekadanta works offline.
-- On Mac, allow **Microphone** and **Accessibility** when asked. Accessibility is what lets it paste for you. Meetings also need **Screen & System Audio Recording**.
-- Ekadanta pastes through the clipboard, then puts your previous clipboard text back. Copied images and files are not restored.
+
+## Permissions
+
+macOS asks for each one the first time it is needed.
+
+| Permission | Used for | Without it |
+|---|---|---|
+| Microphone | Hearing you, only while you dictate or record a meeting | Nothing can be transcribed |
+| Accessibility | Typing the text into the app you're using | Dictated text goes to your clipboard to paste yourself |
+| System Audio Recording | Hearing the other side of a meeting | Meetings contain only your side |
+
+Ekadanta does not need to record your screen, watch your keyboard or read your clipboard, and it needs no administrator rights. Windows has only the microphone setting, which is usually already on.
 
 ## Build it
 

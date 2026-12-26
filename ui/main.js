@@ -23,6 +23,13 @@ const showError = (error) => showStatus({ kind: "error", value: error });
 $("retry").onclick = () => invoke("retry_install");
 listen("status", (event) => showStatus(event.payload)).then(() => invoke("status").then(showStatus));
 
+// Hold or toggle
+
+const modes = [...document.getElementsByName("mode")];
+const showMode = () => invoke("dictation_mode").then((mode) => modes.forEach((m) => (m.checked = m.value === mode)));
+modes.forEach((m) => (m.onchange = () => invoke("set_dictation_mode", { mode: m.value }).catch(showError)));
+showMode();
+
 // Meetings
 
 let startedAt = null; // when the current meeting started, or null

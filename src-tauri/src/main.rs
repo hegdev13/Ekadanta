@@ -7,7 +7,7 @@ mod model;
 mod overlay;
 mod transcribe;
 
-use dictation::Shortcut;
+use dictation::{ModeSetting, Shortcut};
 use meeting::Meetings;
 use overlay::Placement;
 use serde::Serialize;
@@ -183,6 +183,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         transcriber.clone(),
     ));
     app.manage(Placement::load(data_dir.join("pill")));
+    app.manage(ModeSetting::load(data_dir.join("dictation-mode")));
 
     let open = MenuItem::with_id(app, "open", "Open Ekadanta", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
@@ -239,6 +240,8 @@ fn main() {
             status,
             retry_install,
             overlay::drag_pill,
+            dictation::dictation_mode,
+            dictation::set_dictation_mode,
             meeting::start_meeting,
             meeting::edit_meeting,
             meeting::stop_meeting,
