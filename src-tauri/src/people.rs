@@ -19,7 +19,7 @@ fn name(label: &str) -> Option<&str> {
 
 #[cfg(windows)]
 #[derive(Default)]
-pub struct Zoom;
+pub struct Zoom {}
 
 #[cfg(windows)]
 impl Zoom {
