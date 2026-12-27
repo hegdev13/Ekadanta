@@ -1,20 +1,25 @@
 //! Meetings: records the microphone and the computer's sound side by side, and
-//! keeps a Markdown file with the user's notes and a timestamped transcript.
+//! keeps the user's notes and a timestamped transcript, which says who spoke
+//! where the call app shows it.
 
 use crate::{
     audio::{Recording, Source},
     dictation::MICROPHONE_BLOCKED,
+    people::Zoom,
     permissions::{access, Access, Permission},
     settings::Store,
+    tidy::tidy,
     transcribe::{Clip, Splitter, Transcriber},
     App,
 };
 use anyhow::{anyhow, bail, Context, Result};
-use chrono::{DateTime, Local};
-use serde::Serialize;
+use chrono::Local;
+use serde::{Deserialize, Serialize};
 use std::{
+    collections::{BTreeSet, HashMap},
     ffi::OsStr,
     fs,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         mpsc::{channel, Receiver, RecvTimeoutError, Sender},
@@ -28,6 +33,10 @@ use tauri::{AppHandle, Emitter, Manager, State};
 const TICK: Duration = Duration::from_millis(500);
 /// How far behind real time audio may arrive before it counts as silence.
 const LATE: f32 = 1.0;
+/// How often to see who is speaking, and about how long the call app takes to
+/// show it.
+const GLANCE: Duration = Duration::from_millis(700);
+const LAG: f32 = 1.0;
 
 #[cfg(target_os = "macos")]
 const NO_COMPUTER_AUDIO: &str = "Nothing heard from the computer yet. If others are talking, \
@@ -36,27 +45,56 @@ const NO_COMPUTER_AUDIO: &str = "Nothing heard from the computer yet. If others 
 const NO_COMPUTER_AUDIO: &str = "Nothing heard from the computer yet. If others are talking, \
      check that their sound plays through your default speakers or headphones";
 
-#[derive(Clone, Copy, PartialEq, Debug, Serialize)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Speaker {
     Me,
     Them,
 }
 
-#[derive(Clone, Serialize)]
+/// Something that was said, in seconds from the start of the meeting.
+struct Heard {
+    speaker: Speaker,
+    time: Range<f32>,
+    text: String,
+}
+
+/// Who the call app showed as speaking from this moment on.
+struct Sighting {
+    at: f32,
+    /// Last of all, and just before that. The user is one of them half the time.
+    latest: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 struct Line {
     /// Seconds from the start of the meeting.
     at: u32,
-    speaker: Speaker,
+    /// "Me", a name, or "Them".
+    who: String,
     text: String,
+}
+
+/// A meeting as it is saved.
+#[derive(Serialize, Deserialize)]
+pub struct Saved {
+    title: Option<String>,
+    /// Seconds since 1970.
+    started: i64,
+    ended: i64,
+    notes: String,
+    lines: Vec<Line>,
 }
 
 /// The meeting in progress.
 struct Meeting {
     file: PathBuf,
-    started: DateTime<Local>,
+    started: i64,
     clock: Instant,
     notes: String,
-    lines: Vec<Line>,
+    heard: Vec<Heard>,
+    sightings: Vec<Sighting>,
+    /// Everyone the call app has shown, the user included.
+    people: BTreeSet<String>,
     warning: Option<String>,
     unsaved: bool,
 }
@@ -74,39 +112,133 @@ impl Meeting {
     fn new(folder: &Path) -> Self {
         let started = Local::now();
         Self {
-            file: folder.join(started.format("%Y-%m-%d %H.%M.%S.md").to_string()),
-            started,
+            file: folder.join(started.format("%Y-%m-%d %H.%M.%S.json").to_string()),
+            started: started.timestamp(),
             clock: Instant::now(),
             notes: String::new(),
-            lines: Vec::new(),
+            heard: Vec::new(),
+            sightings: Vec::new(),
+            people: BTreeSet::new(),
             warning: None,
             unsaved: true,
         }
     }
 
-    /// The two sides are transcribed separately, so lines can arrive out of order.
-    fn add(&mut self, line: Line) {
-        let position = self.lines.partition_point(|l| l.at <= line.at);
-        self.lines.insert(position, line);
+    /// Takes in what a clip says, in place of any draft of the same clip.
+    fn add(&mut self, speaker: Speaker, from: f32, new: Vec<Heard>) {
+        self.heard
+            .retain(|h| h.speaker != speaker || h.time.start < from);
+        // The two sides are transcribed separately, so they arrive out of order.
+        for heard in new {
+            let start = heard.time.start;
+            let position = self.heard.partition_point(|h| h.time.start <= start);
+            self.heard.insert(position, heard);
+        }
         self.unsaved = true;
     }
 
-    fn markdown(&self) -> String {
-        let began = self.started.format("%-d %B %Y, %H:%M");
-        let mut text = format!("# Meeting\n\n{began} to {}\n", Local::now().format("%H:%M"));
-        if !self.notes.trim().is_empty() {
-            text += &format!("\n## Notes\n\n{}\n", self.notes.trim());
+    /// Takes in who the call app shows, whoever spoke last at the end.
+    fn see(&mut self, at: f32, mut people: Vec<String>) {
+        self.people.extend(people.iter().cloned());
+        let latest = people.split_off(people.len().saturating_sub(2));
+        if self.sightings.last().map(|s| &s.latest) != Some(&latest) {
+            self.sightings.push(Sighting { at, latest });
         }
-        text += "\n## Transcript\n";
-        for line in &self.lines {
-            let (at, speaker) = (timestamp(line.at), line.speaker);
-            text += &format!("\n**{speaker:?}** ({at}): {}\n", line.text);
+    }
+
+    /// Who the call app showed during `time`, and for how long each.
+    fn seen(&self, time: &Range<f32>) -> impl Iterator<Item = (&Sighting, f32)> {
+        let (from, until) = (time.start + LAG, time.end + LAG);
+        let first = self.sightings.partition_point(|s| s.at <= from);
+        let mut sightings = self.sightings[first.saturating_sub(1)..].iter().peekable();
+        std::iter::from_fn(move || {
+            let sighting = sightings.next().filter(|s| s.at < until)?;
+            let end = sightings.peek().map_or(until, |next| next.at.min(until));
+            Some((sighting, end - sighting.at.max(from)))
+        })
+    }
+
+    /// The user's own name: the one shown for a larger share of the time when
+    /// the microphone hears speech than when the computer does.
+    fn me(&self) -> Option<&str> {
+        let mut shown: HashMap<&str, [f32; 2]> = HashMap::new();
+        let mut total = [0.0; 2];
+        for heard in &self.heard {
+            let side = heard.speaker as usize;
+            for (sighting, seconds) in self.seen(&heard.time) {
+                if let Some(name) = sighting.latest.last() {
+                    shown.entry(name).or_default()[side] += seconds;
+                    total[side] += seconds;
+                }
+            }
         }
-        text
+        let share = |shown: [f32; 2], side: usize| shown[side] / total[side].max(1.0);
+        let scores = shown
+            .into_iter()
+            .map(|(name, shown)| (name, share(shown, 0) - share(shown, 1)));
+        let (name, score) = scores.max_by(|a, b| a.1.total_cmp(&b.1))?;
+        (score > 0.2).then_some(name)
+    }
+
+    /// Which of the others was speaking. The app can still show the user, who
+    /// spoke just before; then it is whoever spoke before them.
+    fn other(&self, time: &Range<f32>, me: Option<&str>) -> Option<&str> {
+        let mut shown: HashMap<&str, f32> = HashMap::new();
+        for (sighting, seconds) in self.seen(time) {
+            let mut latest = sighting.latest.iter().rev().map(String::as_str);
+            if let Some(name) = latest.find(|name| Some(*name) != me) {
+                *shown.entry(name).or_default() += seconds;
+            }
+        }
+        if let Some((name, _)) = shown.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+            return Some(name);
+        }
+        // Nothing to see, but in a call of two there is only one it can be.
+        let mut others = self.people.iter().filter(|name| Some(&***name) != me);
+        let only = others.next().filter(|_| me.is_some())?;
+        others.next().is_none().then_some(only)
+    }
+
+    /// Splits stretches of speech where the speaker changes.
+    fn turns(&self, speaker: Speaker, speech: &[Range<f32>]) -> Vec<Range<usize>> {
+        let me = self.me();
+        let who = |i: usize| match speaker {
+            Speaker::Me => None,
+            Speaker::Them => self.other(&speech[i], me),
+        };
+        let mut turns: Vec<Range<usize>> = Vec::new();
+        for i in 0..speech.len() {
+            match turns.last_mut() {
+                Some(turn) if who(i) == who(turn.start) => turn.end = i + 1,
+                _ => turns.push(i..i + 1),
+            }
+        }
+        turns
+    }
+
+    fn lines(&self) -> Vec<Line> {
+        let me = self.me();
+        let line = |heard: &Heard| Line {
+            at: heard.time.start as u32,
+            who: match heard.speaker {
+                Speaker::Me => "Me",
+                Speaker::Them => self.other(&heard.time, me).unwrap_or("Them"),
+            }
+            .into(),
+            text: heard.text.clone(),
+        };
+        self.heard.iter().map(line).collect()
     }
 
     fn save(&mut self) -> Result<()> {
-        replace(&self.file, &self.markdown())?;
+        let meeting = Saved {
+            title: None,
+            started: self.started,
+            ended: Local::now().timestamp(),
+            notes: self.notes.trim().into(),
+            lines: self.lines(),
+        };
+        meeting.write(&self.file)?;
         self.unsaved = false;
         Ok(())
     }
@@ -115,36 +247,28 @@ impl Meeting {
         Snapshot {
             notes: self.notes.clone(),
             elapsed: self.clock.elapsed().as_secs(),
-            lines: self.lines.clone(),
+            lines: self.lines(),
             warning: self.warning.clone(),
         }
     }
 }
 
-/// Writes the file in one step, so a crash never leaves half a meeting.
-fn replace(file: &Path, text: &str) -> Result<()> {
-    let part = file.with_extension("part");
-    fs::write(&part, text)
-        .and_then(|()| fs::rename(&part, file))
-        .with_context(|| format!("could not save {}", file.display()))
-}
+impl Saved {
+    fn read(file: &Path) -> Result<Self> {
+        Ok(serde_json::from_str(&fs::read_to_string(file)?)?)
+    }
 
-/// The meeting's text with another title on its first line.
-fn renamed(text: &str, title: &str) -> String {
-    let rest = text.split_once('\n').map_or("", |(_, rest)| rest);
-    format!("# {title}\n{rest}")
+    /// Writes the file in one step, so a crash never leaves half a meeting.
+    fn write(&self, file: &Path) -> Result<()> {
+        let part = file.with_extension("part");
+        fs::write(&part, serde_json::to_string(self)?)
+            .and_then(|()| fs::rename(&part, file))
+            .context("could not save the meeting")
+    }
 }
 
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn timestamp(seconds: u32) -> String {
-    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    match h {
-        0 => format!("{m:02}:{s:02}"),
-        _ => format!("{h}:{m:02}:{s:02}"),
-    }
 }
 
 /// One side of the conversation.
@@ -220,7 +344,7 @@ impl Meetings {
 
     /// Only ever a file directly inside the meetings folder.
     fn path(&self, file: &str) -> Result<PathBuf> {
-        if Path::new(file).file_name() != Some(OsStr::new(file)) || !file.ends_with(".md") {
+        if Path::new(file).file_name() != Some(OsStr::new(file)) || !file.ends_with(".json") {
             bail!("That isn't a meeting");
         }
         Ok(self.folder.join(file))
@@ -261,6 +385,19 @@ pub fn start(app: &AppHandle) -> Result<Snapshot> {
     let transcriber = meetings.transcriber.clone();
     app.set_recording(true);
     let _ = app.emit("meeting", &snapshot);
+    let seen = Arc::downgrade(&meeting);
+    thread::spawn(move || {
+        let mut zoom = Zoom::default();
+        // Ends when the meeting does.
+        while let Some(meeting) = seen.upgrade() {
+            let people = zoom.people();
+            let mut meeting = meeting.lock().unwrap();
+            let at = meeting.clock.elapsed().as_secs_f32();
+            meeting.see(at, people);
+            drop(meeting);
+            thread::sleep(GLANCE);
+        }
+    });
     let thread = thread::spawn(move || {
         let result = run(&app, &shared, &transcriber, [me, them], stopped);
         app.set_recording(false);
@@ -337,18 +474,34 @@ fn write_down(
     speaker: Speaker,
     clips: Vec<Clip>,
 ) {
-    for clip in clips {
-        let at = clip.at as u32;
-        // One failed clip shouldn't end the meeting, but it must be visible.
-        let text = transcriber.transcribe(clip.audio).unwrap_or_else(|e| {
-            eprintln!("meeting: {e:#}");
-            "[could not be transcribed]".into()
-        });
-        if !text.is_empty() {
-            let mut meeting = meeting.lock().unwrap();
-            meeting.add(Line { at, speaker, text });
-            let _ = app.emit("meeting", meeting.snapshot());
+    let mut clips = clips.into_iter().peekable();
+    while let Some(clip) = clips.next() {
+        // A slow computer can be behind. What follows a draft replaces it.
+        if !clip.complete && clips.peek().is_some() {
+            continue;
         }
+        let speech = clip.speech();
+        let turns = match clip.complete {
+            true => meeting.lock().unwrap().turns(speaker, &speech),
+            false => std::iter::once(0..speech.len()).collect(),
+        };
+        let read = |turn: Range<usize>| Heard {
+            speaker,
+            time: speech[turn.start].start..speech[turn.end - 1].end,
+            // One failed clip shouldn't end the meeting, but it must be visible.
+            text: match transcriber.transcribe(clip.audio(turn)) {
+                Ok(text) => tidy(&text),
+                Err(e) => {
+                    eprintln!("meeting: {e:#}");
+                    "[could not be transcribed]".into()
+                }
+            },
+        };
+        let mut heard: Vec<Heard> = turns.into_iter().map(read).collect();
+        heard.retain(|h| !h.text.is_empty());
+        let mut meeting = meeting.lock().unwrap();
+        meeting.add(speaker, speech[0].start, heard);
+        let _ = app.emit("meeting", meeting.snapshot());
     }
 }
 
@@ -410,8 +563,9 @@ pub fn name_meeting(meetings: State<Meetings>, file: String, title: String) -> R
     let title = one_line(&title);
     if !title.is_empty() {
         let path = meetings.path(&file).map_err(text)?;
-        let saved = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        replace(&path, &renamed(&saved, &title)).map_err(text)?;
+        let mut saved = Saved::read(&path).map_err(text)?;
+        saved.title = Some(title);
+        saved.write(&path).map_err(text)?;
     }
     *meetings.unnamed.lock().unwrap() = None;
     Ok(())
@@ -420,8 +574,9 @@ pub fn name_meeting(meetings: State<Meetings>, file: String, title: String) -> R
 #[derive(Serialize)]
 pub struct Past {
     file: String,
-    title: String,
-    date: String,
+    title: Option<String>,
+    started: i64,
+    ended: i64,
 }
 
 /// Saved meetings, newest first.
@@ -431,25 +586,31 @@ pub fn past_meetings(meetings: State<Meetings>) -> Vec<Past> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| entry.path().extension() == Some(OsStr::new("md")))
+        .filter(|entry| entry.path().extension() == Some(OsStr::new("json")))
         .filter_map(|entry| {
-            let text = fs::read_to_string(entry.path()).ok()?;
-            let mut lines = text.lines();
+            let saved = Saved::read(&entry.path()).ok()?;
             Some(Past {
                 file: entry.file_name().into_string().ok()?,
-                title: lines.next()?.trim_start_matches("# ").to_string(),
-                date: lines.nth(1).unwrap_or_default().to_string(),
+                title: saved.title,
+                started: saved.started,
+                ended: saved.ended,
             })
         })
         .collect();
-    past.sort_by(|a, b| b.file.cmp(&a.file));
+    past.sort_by_key(|meeting| std::cmp::Reverse(meeting.started));
     past
 }
 
 #[tauri::command(async)]
-pub fn open_meeting(meetings: State<Meetings>, file: String) -> Result<(), String> {
+pub fn read_meeting(meetings: State<Meetings>, file: String) -> Result<Saved, String> {
     let path = meetings.path(&file).map_err(text)?;
-    tauri_plugin_opener::open_path(path, None::<&str>).map_err(|e| e.to_string())
+    Saved::read(&path).map_err(text)
+}
+
+#[tauri::command(async)]
+pub fn delete_meeting(meetings: State<Meetings>, file: String) -> Result<(), String> {
+    let path = meetings.path(&file).map_err(text)?;
+    fs::remove_file(path).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -457,37 +618,110 @@ mod tests {
     use super::*;
     use crate::transcribe::tests::{model_dir, speak};
 
-    fn line(at: u32, speaker: Speaker, text: &str) -> Line {
-        Line {
-            at,
+    fn heard(speaker: Speaker, time: Range<f32>, text: &str) -> Heard {
+        Heard {
             speaker,
+            time,
             text: text.into(),
         }
     }
 
+    fn who(meeting: &Meeting) -> Vec<String> {
+        meeting.lines().into_iter().map(|line| line.who).collect()
+    }
+
     #[test]
-    fn writes_notes_and_both_sides_in_time_order() {
+    fn saves_notes_and_both_sides_in_time_order() {
         let folder = std::env::temp_dir().join(format!("ekadanta-meeting-{}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
         let mut meeting = Meeting::new(&folder);
         meeting.notes = "- Ask about March\n".into();
-        meeting.add(line(3, Speaker::Me, "Hello."));
-        meeting.add(line(3725, Speaker::Me, "Goodbye."));
-        meeting.add(line(65, Speaker::Them, "Hi there."));
+        let (me, them) = (Speaker::Me, Speaker::Them);
+        meeting.add(me, 3.2, vec![heard(me, 3.2..4.0, "Hello.")]);
+        meeting.add(me, 70.0, vec![heard(me, 70.0..71.0, "Goodbye.")]);
+        meeting.add(them, 65.0, vec![heard(them, 65.0..66.0, "Hi")]);
+        // The same clip again, with more in it.
+        meeting.add(them, 65.0, vec![heard(them, 65.0..67.0, "Hi there.")]);
         meeting.save().unwrap();
 
-        let saved = fs::read_to_string(&meeting.file).unwrap();
+        let mut saved = Saved::read(&meeting.file).unwrap();
+        saved.title = Some(one_line("  Budget\nreview "));
+        saved.write(&meeting.file).unwrap();
+        let saved = Saved::read(&meeting.file).unwrap();
         let files = fs::read_dir(&folder).unwrap().count();
         fs::remove_dir_all(&folder).unwrap();
-        let year = Local::now().format("%Y, ").to_string();
-        assert!(saved.starts_with("# Meeting\n\n") && saved.contains(&year));
-        let named = renamed(&saved, &one_line("  Budget\nreview "));
-        assert_eq!(named, saved.replacen("Meeting", "Budget review", 1));
-        assert!(saved.ends_with(
-            "\n## Notes\n\n- Ask about March\n\n## Transcript\n\n\
-             **Me** (00:03): Hello.\n\n**Them** (01:05): Hi there.\n\n**Me** (1:02:05): Goodbye.\n"
-        ));
         assert_eq!(files, 1, "only the meeting itself is left behind");
+        assert_eq!(saved.title.as_deref(), Some("Budget review"));
+        assert_eq!(saved.notes, "- Ask about March");
+        let lines = saved.lines.iter().map(|l| (l.at, &*l.who, &*l.text));
+        assert!(lines.eq([
+            (3, "Me", "Hello."),
+            (65, "Them", "Hi there."),
+            (70, "Me", "Goodbye.")
+        ]));
+    }
+
+    /// The order and the delays are those seen in a real call.
+    #[test]
+    fn names_whoever_is_speaking() {
+        let mut meeting = Meeting::new(Path::new(""));
+        let (me, them) = (Speaker::Me, Speaker::Them);
+        let see = |meeting: &mut Meeting, at: f32, order: [&str; 3]| {
+            meeting.see(at, order.map(String::from).to_vec());
+        };
+        see(&mut meeting, 0.0, ["Chitra", "Asha", "Bala"]);
+        meeting.add(them, 0.5, vec![heard(them, 0.5..5.0, "Shall we start?")]);
+        assert_eq!(who(&meeting), ["Bala"]);
+
+        see(&mut meeting, 6.8, ["Chitra", "Bala", "Asha"]);
+        meeting.add(me, 6.2, vec![heard(me, 6.2..7.8, "Yes.")]);
+        // Zoom still shows Asha, who is the user, when Bala goes on.
+        meeting.add(them, 7.9, vec![heard(them, 7.9..8.6, "Good.")]);
+        see(&mut meeting, 9.5, ["Chitra", "Asha", "Bala"]);
+        assert_eq!(meeting.me(), Some("Asha"));
+        assert_eq!(who(&meeting), ["Bala", "Me", "Bala"]);
+
+        see(&mut meeting, 21.0, ["Asha", "Bala", "Chitra"]);
+        let speech = [15.0..17.0, 17.5..19.5, 20.3..24.0];
+        assert_eq!(meeting.turns(them, &speech), [0..2, 2..3]);
+        assert_eq!(meeting.turns(me, &speech).len(), 1);
+        meeting.add(them, 20.3, vec![heard(them, 20.3..24.0, "I agree.")]);
+        assert_eq!(who(&meeting), ["Bala", "Me", "Bala", "Chitra"]);
+    }
+
+    #[test]
+    fn learns_the_users_name_from_short_remarks() {
+        let mut meeting = Meeting::new(Path::new(""));
+        let (me, them) = (Speaker::Me, Speaker::Them);
+        for i in 0..5 {
+            let t = i as f32 * 20.0;
+            meeting.see(t + 1.0, vec!["Asha".into(), "Bala".into()]);
+            meeting.add(them, t, vec![heard(them, t..t + 15.0, "So.")]);
+            meeting.add(me, t + 15.5, vec![heard(me, t + 15.5..t + 16.5, "Yes.")]);
+            meeting.see(t + 16.2, vec!["Bala".into(), "Asha".into()]);
+            // Bala is talking again, but Zoom takes longer to show it.
+            meeting.add(
+                them,
+                t + 16.6,
+                vec![heard(them, t + 16.6..t + 19.8, "And.")],
+            );
+        }
+        assert_eq!(meeting.me(), Some("Asha"));
+        assert!(who(&meeting).iter().all(|who| who == "Me" || who == "Bala"));
+    }
+
+    #[test]
+    fn says_them_when_nobody_can_tell() {
+        let mut meeting = Meeting::new(Path::new(""));
+        let (me, them) = (Speaker::Me, Speaker::Them);
+        meeting.see(0.0, Vec::new());
+        meeting.add(me, 1.0, vec![heard(me, 1.0..4.0, "Hello?")]);
+        meeting.add(them, 5.0, vec![heard(them, 5.0..8.0, "Hi.")]);
+        assert_eq!(who(&meeting), ["Me", "Them"]);
+        // Once the names have been seen, a call of two leaves no doubt.
+        meeting.see(20.0, vec!["Bala".into(), "Asha".into()]);
+        meeting.add(me, 20.0, vec![heard(me, 20.0..24.0, "Better?")]);
+        assert_eq!(who(&meeting), ["Me", "Bala", "Me"]);
     }
 
     /// Plays speech into a splitter as a live source would, in half-second
@@ -533,7 +767,12 @@ mod tests {
 
         let lines: Vec<(f32, String)> = clips
             .into_iter()
-            .map(|c| (c.at, transcriber.transcribe(c.audio).unwrap()))
+            .map(|clip| {
+                assert!(clip.complete, "too short for a draft");
+                let speech = clip.speech();
+                let text = transcriber.transcribe(clip.audio(0..speech.len()));
+                (speech[0].start, text.unwrap())
+            })
             .collect();
         println!("{lines:?}");
         assert_eq!(lines.len(), 2);

@@ -27,6 +27,12 @@ const MIN_REST: Duration = Duration::from_millis(250);
 const MAX_REST: Duration = Duration::from_millis(600);
 /// Audio kept on each side of detected speech; the detector reacts slightly late.
 const PADDING: usize = SAMPLE_RATE as usize / 5;
+/// In a meeting, speech with pauses up to this long is read as one clip, up to
+/// a longest length. The model makes far more mistakes in short fragments.
+const MEETING_PAUSE: usize = 2 * SAMPLE_RATE as usize;
+const MEETING_CLIP: usize = 25 * SAMPLE_RATE as usize;
+/// How much more speech is worth reading a clip again before it is complete.
+const MEETING_DRAFT: usize = 8 * SAMPLE_RATE as usize;
 
 /// Samples the voice detector looks at in one go.
 const WINDOW: usize = 512;
@@ -78,7 +84,12 @@ enum Job {
     Preload,
     /// Let go of the model for good, then reply.
     Close(Sender<()>),
-    Transcribe(Vec<f32>, Sender<Reply>),
+    Transcribe {
+        samples: Vec<f32>,
+        /// Read it in one go, however long. Otherwise long audio is split.
+        whole: bool,
+        reply: Sender<Reply>,
+    },
 }
 
 #[derive(Clone)]
@@ -101,12 +112,10 @@ impl Transcriber {
         let _ = self.0.send(Job::Preload);
     }
 
-    /// Blocks until the text is ready. Returns an empty string if nobody spoke.
+    /// Reads one clip of speech, and blocks until the text is ready.
     pub fn transcribe(&self, audio: Audio) -> Result<String> {
-        Ok(join(
-            "",
-            &self.send(Converter::default().convert(audio)?).recv()??,
-        ))
+        let samples = Converter::default().convert(audio)?;
+        Ok(join("", &self.send(samples, true).recv()??))
     }
 
     /// Waits for the model to finish and go away. Quitting in the middle of its
@@ -118,10 +127,14 @@ impl Transcriber {
         }
     }
 
-    fn send(&self, samples: Vec<f32>) -> Receiver<Reply> {
-        let (tx, rx) = channel();
+    fn send(&self, samples: Vec<f32>, whole: bool) -> Receiver<Reply> {
+        let (reply, rx) = channel();
         // If the worker is gone, `rx` reports it.
-        let _ = self.0.send(Job::Transcribe(samples, tx));
+        let _ = self.0.send(Job::Transcribe {
+            samples,
+            whole,
+            reply,
+        });
         rx
     }
 }
@@ -194,7 +207,7 @@ impl Live {
             && self.pending.len() > self.read + SAMPLE_RATE as usize / 4
         {
             self.read = self.pending.len();
-            let reply = self.transcriber.send(self.pending.clone());
+            let reply = self.transcriber.send(self.pending.clone(), false);
             self.reading = Some((reply, self.read, Instant::now()));
         }
         format!("{} {}", self.settled, self.latest)
@@ -225,7 +238,7 @@ impl Live {
 
     /// Blocks until everything is transcribed.
     pub fn finish(self) -> Result<String> {
-        let pieces = self.transcriber.send(self.pending).recv()??;
+        let pieces = self.transcriber.send(self.pending, false).recv()??;
         Ok(join(&self.settled, &pieces))
     }
 }
@@ -264,11 +277,21 @@ fn worker(model_dir: PathBuf, jobs: Receiver<Job>) {
         match (job, loaded) {
             (Job::Close(_) | Job::Language(_), _) => unreachable!("handled above"),
             (Job::Preload, loaded) => engine = loaded.ok(),
-            (Job::Transcribe(samples, reply), Ok(mut e)) => {
-                let _ = reply.send(e.transcribe(&samples));
+            (
+                Job::Transcribe {
+                    samples,
+                    whole,
+                    reply,
+                },
+                Ok(mut e),
+            ) => {
+                let _ = reply.send(match whole {
+                    true => e.read(&samples, 0..samples.len()).map(|piece| vec![piece]),
+                    false => e.transcribe(&samples),
+                });
                 engine = Some(e);
             }
-            (Job::Transcribe(_, reply), Err(e)) => {
+            (Job::Transcribe { reply, .. }, Err(e)) => {
                 let _ = reply.send(Err(e));
             }
         }
@@ -293,11 +316,35 @@ fn voice_detector(model_dir: &Path, max_seconds: usize) -> Result<VoiceActivityD
     VoiceActivityDetector::create(&config, 60.0).context("could not load the voice detector")
 }
 
-/// A stretch of speech found in a live recording.
+/// Speech found in a live recording: one or more stretches with short pauses.
 pub struct Clip {
-    /// Seconds from the start of the recording.
-    pub at: f32,
-    pub audio: Audio,
+    /// Where the audio begins, and each stretch of speech, in samples from the
+    /// start of the recording.
+    from: usize,
+    speech: Vec<Range<usize>>,
+    samples: Vec<f32>,
+    /// False if it will come again, with more speech at the end.
+    pub complete: bool,
+}
+
+impl Clip {
+    /// Where each stretch of speech is, in seconds from the start of the recording.
+    pub fn speech(&self) -> Vec<Range<f32>> {
+        let seconds = |samples| samples as f32 / SAMPLE_RATE as f32;
+        let speech = self.speech.iter();
+        speech.map(|s| seconds(s.start)..seconds(s.end)).collect()
+    }
+
+    /// The sound of some of the stretches.
+    pub fn audio(&self, stretches: Range<usize>) -> Audio {
+        let speech = &self.speech[stretches];
+        let start = speech[0].start.saturating_sub(self.from + PADDING);
+        let end = speech[speech.len() - 1].end + PADDING - self.from;
+        Audio {
+            samples: self.samples[start..end.min(self.samples.len())].to_vec(),
+            sample_rate: SAMPLE_RATE,
+        }
+    }
 }
 
 /// Cuts a live recording into clips of speech, using little memory however
@@ -305,11 +352,14 @@ pub struct Clip {
 pub struct Splitter {
     vad: VoiceActivityDetector,
     converter: Converter,
-    /// Recent 16 kHz audio, so clips can include padding.
+    /// Recent 16 kHz audio, enough for the longest clip and its padding.
     recent: Vec<f32>,
     /// Total samples received, and how many of those the detector has seen.
     received: usize,
     checked: usize,
+    /// The speech in the clip being collected, and where its last draft ended.
+    speech: Vec<Range<usize>>,
+    drafted: usize,
 }
 
 impl Splitter {
@@ -321,6 +371,8 @@ impl Splitter {
             recent: Vec::new(),
             received: 0,
             checked: 0,
+            speech: Vec::new(),
+            drafted: 0,
         })
     }
 
@@ -347,7 +399,9 @@ impl Splitter {
 
     pub fn finish(mut self) -> Vec<Clip> {
         self.vad.flush();
-        self.clips()
+        let mut clips = self.clips();
+        clips.extend(self.clip(true));
+        clips
     }
 
     fn push_16k(&mut self, samples: &[f32]) -> Vec<Clip> {
@@ -360,7 +414,7 @@ impl Splitter {
             self.checked += WINDOW;
             clips.extend(self.clips());
         }
-        let keep = (2 * MAX_CLIP_SECONDS * SAMPLE_RATE as usize).min(self.recent.len());
+        let keep = (2 * MEETING_CLIP).min(self.recent.len());
         self.recent.drain(..self.recent.len() - keep);
         clips
     }
@@ -373,19 +427,47 @@ impl Splitter {
         let mut clips = Vec::new();
         while let Some(segment) = self.vad.front() {
             let start = segment.start() as usize;
-            let end = (start + segment.samples().len() + PADDING).min(self.received);
-            let from = start.saturating_sub(PADDING).max(self.recent_start());
-            let offset = self.recent_start();
-            clips.push(Clip {
-                at: start as f32 / SAMPLE_RATE as f32,
-                audio: Audio {
-                    samples: self.recent[from - offset..end - offset].to_vec(),
-                    sample_rate: SAMPLE_RATE,
-                },
-            });
+            let end = start + segment.samples().len();
             self.vad.pop();
+            if let Some(so_far) = self.collected() {
+                if start > so_far.end + MEETING_PAUSE || end - so_far.start > MEETING_CLIP {
+                    clips.extend(self.clip(true));
+                }
+            }
+            self.speech.push(start..end);
+        }
+        if let Some(so_far) = self.collected() {
+            let paused = !self.vad.detected() && self.checked > so_far.end + MEETING_PAUSE;
+            if paused || self.checked - so_far.start > MEETING_CLIP {
+                clips.extend(self.clip(true));
+            } else if so_far.end - so_far.start.max(self.drafted) > MEETING_DRAFT {
+                clips.extend(self.clip(false));
+            }
         }
         clips
+    }
+
+    /// From the first to the last speech in the clip being collected.
+    fn collected(&self) -> Option<Range<usize>> {
+        Some(self.speech.first()?.start..self.speech.last()?.end)
+    }
+
+    /// The clip collected so far, if any. Once complete, the next one begins.
+    fn clip(&mut self, complete: bool) -> Option<Clip> {
+        let speech = self.collected()?;
+        let offset = self.recent_start();
+        let from = speech.start.saturating_sub(PADDING).max(offset);
+        let end = (speech.end + PADDING).min(self.received);
+        self.drafted = speech.end;
+        Some(Clip {
+            from,
+            samples: self.recent[from - offset..end - offset].to_vec(),
+            speech: match complete {
+                true => std::mem::take(&mut self.speech),
+                false => self.speech.clone(),
+            },
+            complete,
+        })
     }
 }
 
@@ -413,15 +495,17 @@ impl Engine {
     /// Returns nothing if nobody spoke.
     fn transcribe(&mut self, samples: &[f32]) -> Reply {
         let speech = self.find_speech(samples);
-        let mut piece = |range: Range<usize>| {
-            let text = self.recognize(&samples[range.clone()])?;
-            Ok(Piece { range, text })
-        };
         // Short clips go in whole, so nothing at the edges can be lost.
         if !speech.is_empty() && samples.len() <= MAX_CLIP {
-            return Ok(vec![piece(0..samples.len())?]);
+            return Ok(vec![self.read(samples, 0..samples.len())?]);
         }
-        group(speech).into_iter().map(piece).collect()
+        let read = |range| self.read(samples, range);
+        group(speech).into_iter().map(read).collect()
+    }
+
+    fn read(&mut self, samples: &[f32], range: Range<usize>) -> Result<Piece> {
+        let text = self.recognize(&samples[range.clone()])?;
+        Ok(Piece { range, text })
     }
 
     fn find_speech(&self, samples: &[f32]) -> Vec<Range<usize>> {
@@ -598,6 +682,50 @@ pub mod tests {
         assert!(group(Vec::new()).is_empty());
     }
 
+    #[test]
+    fn keeps_sentences_together_in_meetings() {
+        let transcriber = Transcriber::new(model_dir().into());
+        let mut splitter = Splitter::new(model_dir()).unwrap();
+        let pause = |seconds: f32| vec![0.0; (seconds * SAMPLE_RATE as f32) as usize];
+        let mut samples = Vec::new();
+        for (text, after) in [
+            ("The customers asked for a new price list.", 1.0),
+            ("Please send it to the finance team by Friday.", 1.2),
+            ("Then book the large room for our design review.", 1.5),
+            ("I would like everyone to come and see it.", 5.0),
+            ("Goodbye.", 1.0),
+        ] {
+            samples.extend(speak("together", 16_000, text).samples);
+            samples.extend(pause(after));
+        }
+        let mut clips = Vec::new();
+        for chunk in samples.chunks(SAMPLE_RATE as usize / 2) {
+            clips.extend(splitter.push_16k(chunk));
+        }
+        clips.extend(splitter.finish());
+        let read: Vec<(bool, String)> = clips
+            .iter()
+            .map(|clip| {
+                let all = clip.audio(0..clip.speech.len());
+                (clip.complete, transcriber.transcribe(all).unwrap())
+            })
+            .collect();
+        println!("{read:#?}");
+        let [draft, whole, last] = &read[..] else {
+            panic!("a draft, the whole clip and the last word")
+        };
+        assert!(!draft.0 && draft.1.contains("price") && !draft.1.contains("everyone"));
+        for word in ["price", "finance", "design", "everyone"] {
+            assert_eq!(whole.1.matches(word).count(), 1, "{word:?} in {whole:?}");
+        }
+        assert!(whole.0 && last.0 && last.1.contains("Goodbye"));
+        // Cut where another person starts speaking.
+        let second = transcriber.transcribe(clips[1].audio(1..2)).unwrap();
+        assert!(second.contains("finance") && !second.contains("price"));
+        assert!(!second.contains("design"), "{second:?}");
+        transcriber.close();
+    }
+
     /// Speaks for longer than one clip, in real time, as a microphone would.
     #[test]
     fn shows_words_while_speaking_and_settles_old_ones() {
@@ -660,7 +788,7 @@ pub mod tests {
     #[test]
     fn closing_waits_for_the_model() {
         let transcriber = Transcriber::new(model_dir().into());
-        let reply = transcriber.send(speak("close", 16_000, "Nearly done.").samples);
+        let reply = transcriber.send(speak("close", 16_000, "Nearly done.").samples, false);
         transcriber.close();
         assert!(reply.try_recv().unwrap().is_ok(), "the work was finished");
         assert!(transcriber

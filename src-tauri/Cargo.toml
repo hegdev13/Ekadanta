@@ -31,7 +31,7 @@ whisper-rs = "0.16"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSResponder", "NSWindow"] }
 objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "objc2", "AudioHardware"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString"] }
 whisper-rs = { version = "0.16", features = ["metal"] }
 
 [target.'cfg(windows)'.dependencies]

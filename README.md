@@ -12,7 +12,7 @@ With Bluetooth headphones, dictation uses the computer's own microphone, which s
 
 To find your last dictations again, turn on **Keep** in the Ekadanta window. They are saved only on your computer.
 
-**Meetings:** when a call starts, Ekadanta offers to take notes. You can also press **Take notes** on its **Meetings** page. It notices calls by asking the system which app is using the microphone; turn that off in **Settings**. It transcribes your microphone ("Me") and the computer's sound ("Them"), and saves your notes and the transcript as Markdown in the `Ekadanta` folder in your home folder, named by date and time. You can give them a title afterwards. Wear headphones, or the other side can appear twice. Tell people you're transcribing; in some places the law requires it.
+**Meetings:** when a call starts, Ekadanta offers to take notes. You can also press **Take notes** on its **Meetings** page. It notices calls by asking the system which app is using the microphone; turn that off in **Settings**. It transcribes your microphone ("Me") and the computer's sound ("Them"). On a Mac, in the Zoom app, it writes the name of whoever is speaking instead of "Them". Your notes and the transcript stay in the app, on the **Meetings** page, where you can read, copy or delete them. You can give them a title afterwards. Wear headphones, or the other side can appear twice. Tell people you're transcribing; in some places the law requires it.
 
 **Hinglish:** choose it under **Language** in **Settings** to write mixed Hindi and English in English letters, in dictation and in meetings. It is less accurate than English, writes no punctuation and is a little slower. The first use can take 15 seconds to get ready. On Windows it needs a processor with AVX2, which most have had since 2013.
 
@@ -25,7 +25,7 @@ macOS asks for each one the first time it is needed, and **Settings** shows wher
 | Permission | Used for | Without it |
 |---|---|---|
 | Microphone | Hearing you, only while you dictate or record a meeting | Nothing can be transcribed |
-| Device Control and Data Access (called Accessibility before macOS 27) | Typing the text into the app you're using | Dictated text goes to your clipboard to paste yourself |
+| Device Control and Data Access (called Accessibility before macOS 27) | Typing the text into the app you're using, and seeing who is speaking in Zoom | Dictated text goes to your clipboard to paste yourself, and other people are called "Them" |
 | System Audio Recording | Hearing the other side of a meeting | Meetings contain only your side |
 
 Ekadanta does not need to record your screen, watch your keyboard or read your clipboard, and it needs no administrator rights. Windows has only the microphone setting, which is usually already on.

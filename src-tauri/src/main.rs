@@ -7,6 +7,7 @@ mod history;
 mod meeting;
 mod model;
 mod overlay;
+mod people;
 mod permissions;
 mod settings;
 mod shortcut;
@@ -226,7 +227,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     });
 
     app.manage(Meetings::new(
-        app.path().home_dir()?.join("Ekadanta"),
+        data_dir.join("meetings"),
         data_dir.join("model"),
         transcriber.clone(),
     ));
@@ -317,7 +318,8 @@ fn main() {
             meeting::unnamed_meeting,
             meeting::name_meeting,
             meeting::past_meetings,
-            meeting::open_meeting
+            meeting::read_meeting,
+            meeting::delete_meeting
         ])
         .setup(setup)
         .build(tauri::generate_context!())

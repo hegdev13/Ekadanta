@@ -147,9 +147,10 @@ window.addEventListener("keydown", async (event) => {
 // Recent dictations
 
 const sameDay = (a, b) => a.toDateString() === b.toDateString();
+const clock = (seconds) => new Date(seconds * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 function when(seconds) {
   const date = new Date(seconds * 1000);
-  const time = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const time = clock(seconds);
   return sameDay(date, new Date()) ? `Today, ${time}` : `${date.toLocaleDateString([], { day: "numeric", month: "short" })}, ${time}`;
 }
 
@@ -179,7 +180,7 @@ $("forget").onclick = () => invoke("delete_dictations").catch(showError).then(sh
 
 const uses = {
   microphone: ["Microphone", "To hear you."],
-  typing: ["Typing for you", isMac ? "Called Device Control and Data Access, or Accessibility before macOS 27." : ""],
+  typing: ["Typing for you", isMac ? "Called Device Control and Data Access, or Accessibility before macOS 27. Also used to see who is speaking in Zoom." : ""],
   computer: ["Computer sound", "To write down the other side of a call. Not needed for dictation."],
 };
 const answers = { allowed: "Allowed", denied: "Not allowed", unasked: "Not asked yet", unknown: "Can't tell" };
@@ -222,6 +223,14 @@ function time(seconds) {
   return h ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
 
+function showLines(box, lines) {
+  box.replaceChildren(...lines.map(({ at, who, text }) => {
+    const line = element("p");
+    line.append(element("time", time(at)), element("b", who), element("span", text));
+    return line;
+  }));
+}
+
 async function showMeeting(meeting) {
   const opening = meeting && startedAt === null;
   // Never overwrite these while the user may be typing in them.
@@ -237,15 +246,14 @@ async function showMeeting(meeting) {
 
   const box = $("transcript");
   const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 20;
-  box.replaceChildren(...(meeting?.lines ?? []).map(({ at, speaker, text }) => {
-    const line = element("p");
-    line.append(element("time", time(at)), element("b", speaker), text);
-    return line;
-  }));
+  showLines(box, meeting?.lines ?? []);
   if (meeting && !meeting.lines.length) box.textContent = "Listening. Words appear after each pause.";
   if (atEnd) box.scrollTop = box.scrollHeight;
 
-  if (opening) go("meetings");
+  if (opening) {
+    closeReader();
+    go("meetings");
+  }
   if (!meeting) {
     showPast();
     const file = await invoke("unnamed_meeting");
@@ -266,13 +274,18 @@ function showNaming(file) {
   $("naming").hidden = !file;
   $("title").value = "";
   if (file) {
+    closeReader();
     go("meetings");
     $("title").focus();
   }
 }
 
 async function name(title) {
-  await invoke("name_meeting", { file: unnamed, title }).then(() => showNaming(null), showError);
+  const file = unnamed;
+  await invoke("name_meeting", { file, title }).then(() => {
+    showNaming(null);
+    openReader(file);
+  }, showError);
   showPast();
 }
 $("naming").onsubmit = (event) => {
@@ -283,14 +296,56 @@ $("skip").onclick = () => name("");
 
 async function showPast() {
   const past = await invoke("past_meetings");
-  $("past").replaceChildren(...past.map(({ file, title, date }) => {
+  $("past").replaceChildren(...past.map((meeting) => {
     const [item, body, open] = [element("li"), element("div"), element("button", "Open")];
-    body.append(element("p", title), element("time", date));
-    open.onclick = () => invoke("open_meeting", { file }).catch(showError);
+    body.append(element("p", meeting.title ?? "Meeting"), element("time", span(meeting)));
+    open.onclick = () => openReader(meeting.file);
     item.append(body, open);
     return item;
   }));
 }
+
+// Reading a past meeting
+
+const span = ({ started, ended }) => `${when(started)} to ${clock(ended)}`;
+
+async function openReader(file) {
+  const meeting = await invoke("read_meeting", { file }).catch(showError);
+  if (!meeting) return;
+  const title = meeting.title ?? "Meeting";
+  $("name").textContent = title;
+  $("date").textContent = span(meeting);
+  $("own-notes").textContent = meeting.notes;
+  $("own-notes").hidden = !meeting.notes;
+  showLines($("lines"), meeting.lines);
+  if (!meeting.lines.length) $("lines").textContent = "Nothing was said.";
+  $("copy").textContent = "Copy";
+  $("copy").onclick = async () => {
+    const lines = meeting.lines.map(({ at, who, text }) => `${who} (${time(at)}): ${text}`);
+    const text = [title, span(meeting), meeting.notes, ...lines].filter(Boolean).join("\n\n");
+    await invoke("copy_text", { text }).then(() => ($("copy").textContent = "Copied"), showError);
+    setTimeout(() => ($("copy").textContent = "Copy"), 1200);
+  };
+  $("delete").textContent = "Delete";
+  $("delete").onclick = async () => {
+    if ($("delete").textContent === "Delete") {
+      $("delete").textContent = "Delete for good?";
+      setTimeout(() => ($("delete").textContent = "Delete"), 4000);
+      return;
+    }
+    await invoke("delete_meeting", { file }).then(closeReader, showError);
+    showPast();
+  };
+  $("overview").hidden = true;
+  $("reader").hidden = false;
+  $("back").focus();
+}
+
+function closeReader() {
+  $("overview").hidden = false;
+  $("reader").hidden = true;
+}
+$("back").onclick = closeReader;
 
 $("start").onclick = () => {
   $("start").disabled = true;

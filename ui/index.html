@@ -38,27 +38,40 @@
   </section>
 
   <section id="meetings" hidden>
-    <div class="row">
-      <h1>Meetings</h1>
-      <span id="clock" hidden></span>
-      <button id="start" class="primary">Take notes</button>
-      <button id="stop" hidden>Stop</button>
-    </div>
-    <p id="warning" class="error" role="alert" hidden></p>
-    <p id="hint" class="quiet">Writes down your microphone and this computer's sound. Wear headphones so lines don't appear twice, and tell people you're transcribing.</p>
-    <form id="naming" class="card" hidden>
-      <label for="title">Your notes are saved. Give them a name?</label>
+    <div id="overview">
       <div class="row">
-        <input id="title" placeholder="Meeting" autocomplete="off">
-        <button class="primary">Save</button>
-        <button type="button" id="skip">Skip</button>
+        <h1>Meetings</h1>
+        <span id="clock" hidden></span>
+        <button id="start" class="primary">Take notes</button>
+        <button id="stop" hidden>Stop</button>
       </div>
-    </form>
-    <div id="live" hidden>
-      <textarea id="notes" placeholder="Your own notes" aria-label="Your own notes"></textarea>
-      <div id="transcript" tabindex="0" aria-label="Live transcript"></div>
+      <p id="warning" class="error" role="alert" hidden></p>
+      <p id="hint" class="quiet">Writes down your microphone and this computer's sound. Wear headphones so lines don't appear twice, and tell people you're transcribing. Meetings are saved only in this app.</p>
+      <form id="naming" class="card" hidden>
+        <label for="title">Your notes are saved. Give them a name?</label>
+        <div class="row">
+          <input id="title" placeholder="Meeting" autocomplete="off">
+          <button class="primary">Save</button>
+          <button type="button" id="skip">Skip</button>
+        </div>
+      </form>
+      <div id="live" hidden>
+        <textarea id="notes" placeholder="Your own notes" aria-label="Your own notes"></textarea>
+        <div id="transcript" class="transcript" tabindex="0" aria-label="Live transcript"></div>
+      </div>
+      <ul id="past" class="list"></ul>
     </div>
-    <ul id="past" class="list"></ul>
+    <div id="reader" hidden>
+      <button id="back" class="plain">‹ All meetings</button>
+      <div class="row">
+        <h1 id="name"></h1>
+        <button id="copy">Copy</button>
+        <button id="delete">Delete</button>
+      </div>
+      <time id="date"></time>
+      <p id="own-notes"></p>
+      <div id="lines" class="transcript"></div>
+    </div>
   </section>
 
   <section id="settings" hidden>
