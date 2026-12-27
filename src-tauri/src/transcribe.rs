@@ -614,7 +614,7 @@ pub mod tests {
         let audio = speak("live", 48_000, sentences);
         let seconds = audio.samples.len() as f32 / 48_000.0;
         assert!(seconds > MAX_CLIP_SECONDS as f32, "{seconds}");
-        let mut live = Live::new(transcriber);
+        let mut live = Live::new(transcriber.clone());
         let mut first = None;
         let began = Instant::now();
         for chunk in audio.samples.chunks(48_000 / 14) {
@@ -654,6 +654,7 @@ pub mod tests {
         ] {
             assert_eq!(text.matches(word).count(), 1, "{word:?} in {text:?}");
         }
+        transcriber.close(); // or the tests may exit, and crash, before the model is gone
     }
 
     #[test]
@@ -689,6 +690,7 @@ pub mod tests {
             text.contains("Monday") && text.contains("Friday"),
             "{text:?}"
         );
+        transcriber.close();
     }
 
     #[test]
@@ -714,6 +716,7 @@ pub mod tests {
                 assert!(text.contains(word), "missing {word:?} in {text:?}");
             }
         }
+        transcriber.close();
     }
 
     #[test]

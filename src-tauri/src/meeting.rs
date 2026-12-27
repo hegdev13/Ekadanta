@@ -546,5 +546,6 @@ mod tests {
             );
             assert!(text.contains(word), "missing {word:?} in {text:?}");
         }
+        transcriber.close();
     }
 }
