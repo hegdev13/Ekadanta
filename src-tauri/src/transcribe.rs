@@ -695,7 +695,13 @@ pub mod tests {
             ("I would like everyone to come and see it.", 5.0),
             ("Goodbye.", 1.0),
         ] {
-            samples.extend(speak("together", 16_000, text).samples);
+            // Windows voices add silence of their own, which would lengthen the pauses.
+            let speech = speak("together", 16_000, text).samples;
+            let loud = |x: &f32| x.abs() > 0.005;
+            let start = speech.iter().position(loud).unwrap();
+            let end = speech.iter().rposition(loud).unwrap();
+            println!("{} samples of silence", speech.len() - (end - start));
+            samples.extend(&speech[start..end]);
             samples.extend(pause(after));
         }
         let mut clips = Vec::new();
