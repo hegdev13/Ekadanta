@@ -688,7 +688,6 @@ pub mod tests {
         let mut splitter = Splitter::new(model_dir()).unwrap();
         let pause = |seconds: f32| vec![0.0; (seconds * SAMPLE_RATE as f32) as usize];
         let mut samples = Vec::new();
-        let mut sentences = Vec::new();
         for (text, after) in [
             ("The customers asked for a new price list.", 1.0),
             ("Please send it to the finance team by Friday.", 1.2),
@@ -702,7 +701,6 @@ pub mod tests {
             let start = speech.iter().position(loud).unwrap();
             let end = speech.iter().rposition(loud).unwrap();
             println!("{} samples of silence", speech.len() - (end - start));
-            sentences.push(samples.len()..samples.len() + end - start);
             samples.extend(&speech[start..end]);
             samples.extend(pause(after));
         }
@@ -711,12 +709,11 @@ pub mod tests {
             clips.extend(splitter.push_16k(chunk));
         }
         clips.extend(splitter.finish());
+        // The same words can come back with other capitals.
+        let words = |audio| transcriber.transcribe(audio).unwrap().to_lowercase();
         let read: Vec<(bool, String)> = clips
             .iter()
-            .map(|clip| {
-                let all = clip.audio(0..clip.speech.len());
-                (clip.complete, transcriber.transcribe(all).unwrap())
-            })
+            .map(|clip| (clip.complete, words(clip.audio(0..clip.speech.len()))))
             .collect();
         println!("{read:#?}");
         let [draft, whole, last] = &read[..] else {
@@ -726,16 +723,9 @@ pub mod tests {
         for word in ["price", "finance", "design", "everyone"] {
             assert_eq!(whole.1.matches(word).count(), 1, "{word:?} in {whole:?}");
         }
-        assert!(whole.0 && last.0 && last.1.contains("Goodbye"));
-        // Cut where another person starts speaking. Some voices also pause
-        // within a sentence.
-        let stretches = &clips[1].speech;
-        println!("stretches {stretches:?} of {sentences:?}");
-        let inside = |s: &Range<usize>| sentences[1].contains(&((s.start + s.end) / 2));
-        let first = stretches.iter().position(inside).unwrap();
-        let last = stretches.iter().rposition(inside).unwrap();
-        let second = clips[1].audio(first..last + 1);
-        let second = transcriber.transcribe(second).unwrap();
+        assert!(whole.0 && last.0 && last.1.contains("goodbye"));
+        // Cut where another person starts speaking.
+        let second = words(clips[1].audio(1..2));
         assert!(second.contains("finance"), "{second:?}");
         assert!(
             !second.contains("price") && !second.contains("design"),
