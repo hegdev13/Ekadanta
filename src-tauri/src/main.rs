@@ -19,7 +19,7 @@ use history::History;
 use meeting::Meetings;
 use overlay::Placement;
 use serde::Serialize;
-use settings::Store;
+use settings::{Language, Store};
 use std::{
     fs,
     path::PathBuf,
@@ -56,6 +56,8 @@ enum Status {
 
 struct Shared {
     model_dir: PathBuf,
+    /// Held while downloading, so that two never write the same file.
+    installing: Mutex<()>,
     status: Mutex<Status>,
     /// How many things are recording: a dictation, a meeting, or both.
     recordings: AtomicUsize,
@@ -104,7 +106,7 @@ impl App for AppHandle {
     }
 
     fn model_ready(&self) -> bool {
-        model::is_installed(&self.state::<Shared>().model_dir)
+        model::is_installed(&self.state::<Shared>().model_dir, Language::English)
     }
 
     fn rest_pill(&self) {
@@ -149,18 +151,34 @@ impl App for AppHandle {
     }
 }
 
+/// Switches to the chosen language, after downloading its model if needed.
+/// Until then dictation goes on in the language before it.
 fn install_model(app: AppHandle) {
     thread::spawn(move || {
-        app.set_status(Status::Downloading(0));
+        let shared = app.state::<Shared>();
+        let _guard = shared.installing.lock().unwrap();
+        let language = app.state::<Store>().get().language;
+        let missing = !model::is_installed(&shared.model_dir, language);
+        if missing {
+            app.set_status(Status::Downloading(0));
+        }
         let mut last = 0;
-        let result = model::install(&app.state::<Shared>().model_dir, |percent| {
+        let result = model::install(&shared.model_dir, language, |percent| {
             if percent != last {
                 last = percent;
                 app.set_status(Status::Downloading(percent));
             }
         });
         app.set_status(match result {
-            Ok(()) => Status::Ready,
+            Ok(()) => {
+                let transcriber = app.state::<Transcriber>();
+                transcriber.set_language(language);
+                if missing {
+                    // The very first load can take many seconds.
+                    transcriber.preload();
+                }
+                Status::Ready
+            }
             Err(e) => Status::Failed(e.to_string()),
         });
     });
@@ -201,7 +219,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let model_dir = data_dir.join("model");
     let transcriber = Transcriber::new(model_dir.clone());
     app.manage(Shared {
-        model_dir,
+        model_dir: model_dir.clone(),
+        installing: Mutex::new(()),
         status: Mutex::new(Status::Ready),
         recordings: AtomicUsize::new(0),
     });
@@ -255,8 +274,13 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    if !handle.model_ready() {
+    let language = app.state::<Store>().get().language;
+    if model::is_installed(&model_dir, language) {
+        app.state::<Transcriber>().set_language(language);
+    } else {
         install_model(handle.clone());
+    }
+    if !handle.model_ready() {
         handle.show_window();
     }
     Ok(())

@@ -1,10 +1,10 @@
 //! What the user chose in the window, remembered between launches.
 
-use crate::shortcut;
+use crate::{install_model, shortcut};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf, sync::Mutex};
-use tauri::State;
+use tauri::{AppHandle, State};
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -15,9 +15,18 @@ pub enum Mode {
     Toggle,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    English,
+    /// Mixed Hindi and English, written in English letters. Has its own model.
+    Hinglish,
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
+    pub language: Language,
     pub shortcut: String,
     pub mode: Mode,
     /// None picks one automatically.
@@ -34,6 +43,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            language: Language::English,
             shortcut: shortcut::DEFAULT.into(),
             mode: Mode::Hold,
             microphone: None,
@@ -92,7 +102,12 @@ pub fn settings(store: State<Store>) -> Settings {
 
 /// Everything but the shortcut, which has to be tried first: see `set_shortcut`.
 #[tauri::command]
-pub fn change_settings(store: State<Store>, settings: Settings) -> Result<(), String> {
+pub fn change_settings(
+    app: AppHandle,
+    store: State<Store>,
+    settings: Settings,
+) -> Result<(), String> {
+    let new_language = settings.language != store.get().language;
     store
         .change(|current| {
             let shortcut = std::mem::take(&mut current.shortcut);
@@ -101,7 +116,11 @@ pub fn change_settings(store: State<Store>, settings: Settings) -> Result<(), St
                 ..settings
             };
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if new_language {
+        install_model(app);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

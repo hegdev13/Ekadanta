@@ -6,7 +6,7 @@ Local speech to text for Mac and Windows. Dictate into any app, or transcribe a 
 
 ## Use it
 
-**Dictate:** hold **Ctrl+Shift+Space**, speak English, then let go. In **Settings** you can choose another shortcut, or press once to start and again to finish. A small pill shows your words as you speak, and the finished text is typed into the active app without hesitations such as "um". Its dot is green while it listens. Point at the dot to get a cross, which cancels the dictation, as Esc does. To move the pill, open Ekadanta from the menu bar or tray and drag it to any screen edge.
+**Dictate:** hold **Ctrl+Shift+Space**, speak, then let go. In **Settings** you can choose another shortcut, or press once to start and again to finish. A small pill shows your words as you speak, and the finished text is typed into the active app without hesitations such as "um". Its dot is green while it listens. Point at the dot to get a cross, which cancels the dictation, as Esc does. To move the pill, open Ekadanta from the menu bar or tray and drag it to any screen edge.
 
 With Bluetooth headphones, dictation uses the computer's own microphone, which starts at once instead of after a second or two. Choose another under **Microphone** in **Settings**.
 
@@ -14,7 +14,9 @@ To find your last dictations again, turn on **Keep** in the Ekadanta window. The
 
 **Meetings:** when a call starts, Ekadanta offers to take notes. You can also press **Take notes** on its **Meetings** page. It notices calls by asking the system which app is using the microphone; turn that off in **Settings**. It transcribes your microphone ("Me") and the computer's sound ("Them"), and saves your notes and the transcript as Markdown in the `Ekadanta` folder in your home folder, named by date and time. You can give them a title afterwards. Wear headphones, or the other side can appear twice. Tell people you're transcribing; in some places the law requires it.
 
-- The first launch downloads the speech model (108 MB). After that, Ekadanta works offline.
+**Hinglish:** choose it under **Language** in **Settings** to write mixed Hindi and English in English letters, in dictation and in meetings. It is less accurate than English, writes no punctuation and is a little slower. The first use can take 15 seconds to get ready.
+
+The first launch downloads the English speech model (108 MB), and choosing Hinglish downloads another 175 MB. After that, Ekadanta works offline.
 
 ## Permissions
 
@@ -30,7 +32,7 @@ Ekadanta does not need to record your screen, watch your keyboard or read your c
 
 ## Build it
 
-You need Rust and Node, plus Xcode on Mac or the Visual Studio C++ build tools on Windows. Run from the project folder:
+You need Rust, Node and CMake, plus Xcode on Mac, or the Visual Studio C++ build tools and LLVM on Windows. Run from the project folder:
 
 ```bash
 npx @tauri-apps/cli@2 build --bundles app
@@ -40,4 +42,8 @@ On Windows, use `--bundles nsis`.
 
 ## Credits
 
-Speech recognition by [Parakeet TDT-CTC 110M](https://huggingface.co/nvidia/parakeet-tdt_ctc-110m) by NVIDIA ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), converted to ONNX and quantized by the sherpa-onnx project. It runs on [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) (Apache-2.0). Ekadanta is MIT licensed.
+Speech recognition by [Parakeet TDT-CTC 110M](https://huggingface.co/nvidia/parakeet-tdt_ctc-110m) by NVIDIA ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), converted to ONNX and quantized by the sherpa-onnx project. It runs on [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) (Apache-2.0).
+
+Hinglish uses [Whisper Small Hinglish](https://huggingface.co/altslate/whisper-small-hinglish) by altslate (Apache-2.0), based on OpenAI's Whisper. It runs on [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT).
+
+Ekadanta is MIT licensed.

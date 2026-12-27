@@ -89,6 +89,14 @@
 
     <h2>General</h2>
     <div class="row line">
+      <label for="language">Language
+        <small>Hinglish writes mixed Hindi and English in English letters, without punctuation. Choosing it downloads 175 MB, once.</small></label>
+      <select id="language" data-setting="language">
+        <option value="english">English</option>
+        <option value="hinglish">Hinglish</option>
+      </select>
+    </div>
+    <div class="row line">
       <label for="offer">Offer to take notes when a call starts
         <small>Checks which app is using the microphone. It doesn't listen.</small></label>
       <input type="checkbox" switch id="offer" data-setting="offerNotes">

@@ -1,5 +1,7 @@
-//! Downloads the speech models on first launch and checks they are intact.
+//! Downloads the speech models and checks they are intact: English on first
+//! launch, Hinglish when it is chosen.
 
+use crate::settings::Language;
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
@@ -14,6 +16,11 @@ const SPEECH_SHA256: &str = "f628312e9fdf8686374cb01a69425c41732529d540860311f16
 const SPEECH_BYTES: u64 = 108_035_095;
 const VAD_SHA256: &str = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6";
 
+const HINGLISH_URL: &str = "https://huggingface.co/altslate/whisper-small-hinglish/resolve/43dc207c15d541270444e22cc94d19b0fed5d74c/ggml-q5_0.bin";
+const HINGLISH_SHA256: &str = "51b03b728717ab8329cab858f5c2b01cd4f24917659eef1c7fec65471b5d86f3";
+const HINGLISH_BYTES: u64 = 175_209_680;
+
+pub const HINGLISH: &str = "hinglish.bin";
 pub const ENCODER: &str = "encoder.int8.onnx";
 pub const DECODER: &str = "decoder.int8.onnx";
 pub const JOINER: &str = "joiner.int8.onnx";
@@ -28,17 +35,30 @@ const OLD_FILES: [&str; 4] = [
     "LICENSE",
 ];
 
-pub fn is_installed(dir: &Path) -> bool {
+/// Hinglish needs the English files too, for the voice detector.
+pub fn is_installed(dir: &Path, language: Language) -> bool {
     [ENCODER, DECODER, JOINER, TOKENS, VAD]
         .iter()
+        .chain((language == Language::Hinglish).then_some(&HINGLISH))
         .all(|f| dir.join(f).is_file())
 }
 
 /// Downloads whatever is missing. `progress` receives 0..=100.
-pub fn install(dir: &Path, mut progress: impl FnMut(u8)) -> Result<()> {
-    if is_installed(dir) {
-        return Ok(());
+pub fn install(dir: &Path, language: Language, mut progress: impl FnMut(u8)) -> Result<()> {
+    if !is_installed(dir, Language::English) {
+        install_english(dir, &mut progress)?;
     }
+    if !is_installed(dir, language) {
+        let part = dir.join("hinglish.part");
+        download(HINGLISH_URL, &part, HINGLISH_SHA256, |bytes| {
+            progress((bytes * 100 / HINGLISH_BYTES).min(100) as u8)
+        })?;
+        fs::rename(&part, dir.join(HINGLISH))?;
+    }
+    Ok(())
+}
+
+fn install_english(dir: &Path, progress: &mut impl FnMut(u8)) -> Result<()> {
     fs::create_dir_all(dir)?;
     for file in OLD_FILES {
         let _ = fs::remove_file(dir.join(file));
@@ -57,7 +77,10 @@ pub fn install(dir: &Path, mut progress: impl FnMut(u8)) -> Result<()> {
     )?;
     unpack(&archive, dir)?;
     fs::remove_file(&archive)?;
-    ensure!(is_installed(dir), "the speech model download is incomplete");
+    ensure!(
+        is_installed(dir, Language::English),
+        "the speech model download is incomplete"
+    );
     Ok(())
 }
 

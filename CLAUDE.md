@@ -2,11 +2,11 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-Ekadanta is a tray app for Mac and Windows (Tauri 2, Rust, plain HTML/JS) that does local dictation and meeting transcripts. Priorities: everything runs locally, and it stays lightweight. AI summaries and an MCP server come later, and must be off by default. The only network request is the first-launch model download.
+Ekadanta is a tray app for Mac and Windows (Tauri 2, Rust, plain HTML/JS) that does local dictation and meeting transcripts. Priorities: everything runs locally, and it stays lightweight. AI summaries and an MCP server come later, and must be off by default. The only network requests are the model downloads: English on first launch, Hinglish if the user chooses it.
 
 ## Commands
 
-Run `cargo` from `src-tauri/`. If Rust came from Homebrew, first put it on the path: `export PATH="/opt/homebrew/opt/rustup/bin:$PATH"`.
+Run `cargo` from `src-tauri/`. Building needs CMake, and on Windows also LLVM, for whisper.cpp. If Rust came from Homebrew, first put it on the path: `export PATH="/opt/homebrew/opt/rustup/bin:$PATH"`.
 
 ```bash
 cargo test -- --nocapture                # all tests, with transcripts and timings
@@ -16,7 +16,7 @@ cargo fmt
 npx @tauri-apps/cli@2 build --bundles app   # from the repo root; app lands in src-tauri/target/release/bundle/macos
 ```
 
-The speech test downloads the model into `src-tauri/target/test-model` once, then speaks sentences with the system voice (`say` on Mac, SAPI on Windows) and checks the transcript.
+The speech tests download both models (283 MB) into `src-tauri/target/test-model` once, then speak sentences with the system voice (`say` on Mac, SAPI on Windows) and check the transcript.
 
 ## How it fits together
 
@@ -26,7 +26,7 @@ The speech test downloads the model into `src-tauri/target/test-model` once, the
 - `calls.rs` checks every two seconds which apps are using the microphone and speakers, and offers to take notes when a known one uses both. On Windows it reads this from the registry, which only covers the microphone.
 - `history.rs` keeps the last dictations, only if the user turned that on.
 - `dictation.rs` runs a thread that turns shortcut events into record, transcribe and type. While recording it wakes every 70 ms to feed new sound to `Live` (in `transcribe.rs`) and update the pill. `tidy.rs` removes hesitations from the final text. Text is typed directly, not pasted, because reading the clipboard to restore it is a separate macOS permission. In toggle mode it stops when the second press is released, so the keys are up before typing.
-- `transcribe.rs` runs the one thread that owns the model. It loads on first use and unloads after 5 idle minutes. Clips over 15 seconds are split at pauses, with padding because the voice detector reacts late and clips first words. `Live` rereads the latest words as more arrive, and settles what comes before a pause once there are over 15 seconds, so stopping stays quick. Every way of quitting ends in `RunEvent::Exit`, which closes the model first: exiting while it works crashes.
+- `transcribe.rs` runs the one thread that owns the model: Parakeet through sherpa-onnx for English, a Whisper small tuned for Hinglish through whisper.cpp for Hinglish. Only the chosen one is in memory. Whisper gets a 15-second window instead of 30, which halves the work; a smaller one makes it repeat itself, and so does turning off its retries. It loads on first use and unloads after 5 idle minutes. Clips over 15 seconds are split at pauses, with padding because the voice detector reacts late and clips first words. `Live` rereads the latest words as more arrive, and settles what comes before a pause once there are over 15 seconds, so stopping stays quick. Every way of quitting ends in `RunEvent::Exit`, which closes the model first: exiting while it works crashes.
 - `audio.rs` picks the microphone (dictation avoids Bluetooth ones unless chosen, because they take over a second to wake) and records it, or the computer's sound by opening the output device as an input. It keeps the device's own sample rate; `transcribe.rs` converts to 16 kHz.
 - `meeting.rs` runs one thread per meeting that polls both sources every half second. Each has its own `Splitter` (in `transcribe.rs`), which cuts live audio into clips and fills gaps with silence so timestamps stay right. Both share the one speech model. The Markdown file in `~/Ekadanta` is rewritten as the meeting goes, and is the only copy. It is named by date; the window asks for a title once the meeting is over.
 - `overlay.rs` is the floating pill (`ui/overlay.*`). It shows only while dictating (click-through except on its dot, which turns into a cross when the pointer is near, because a click could move focus and break typing) or while the main window is open (draggable). While dictating its window has room for the bubble of words; the rest is transparent. A thread follows the pointer while it is shown, because the page hears nothing while clicks pass through. On Mac the window is kept hidden between uses so it appears at once.

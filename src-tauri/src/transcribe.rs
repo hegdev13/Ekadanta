@@ -1,7 +1,7 @@
 //! Speech to text. One worker thread owns the model, loads it on first use and
 //! drops it after a few idle minutes to give the memory back.
 
-use crate::model;
+use crate::{model, settings::Language};
 use anyhow::{anyhow, Context, Result};
 use sherpa_onnx::{
     LinearResampler, OfflineRecognizer, OfflineRecognizerConfig, SileroVadModelConfig,
@@ -12,6 +12,9 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError},
     time::{Duration, Instant},
+};
+use whisper_rs::{
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
 };
 
 pub const SAMPLE_RATE: i32 = 16_000;
@@ -71,6 +74,7 @@ struct Piece {
 type Reply = Result<Vec<Piece>>;
 
 enum Job {
+    Language(Language),
     Preload,
     /// Let go of the model for good, then reply.
     Close(Sender<()>),
@@ -85,6 +89,11 @@ impl Transcriber {
         let (tx, rx) = channel();
         std::thread::spawn(move || worker(model_dir, rx));
         Self(tx)
+    }
+
+    /// Takes effect with the next job. The language must be installed.
+    pub fn set_language(&self, language: Language) {
+        let _ = self.0.send(Job::Language(language));
     }
 
     /// Starts loading the model so it is ready by the time the user stops talking.
@@ -222,6 +231,7 @@ impl Live {
 }
 
 fn worker(model_dir: PathBuf, jobs: Receiver<Job>) {
+    let mut language = Language::English;
     let mut engine: Option<Engine> = None;
     loop {
         let job = match jobs.recv_timeout(UNLOAD_AFTER) {
@@ -232,19 +242,29 @@ fn worker(model_dir: PathBuf, jobs: Receiver<Job>) {
             }
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        if let Job::Close(reply) = job {
-            drop(engine);
-            let _ = reply.send(());
-            return;
+        match job {
+            Job::Close(reply) => {
+                drop(engine);
+                let _ = reply.send(());
+                return;
+            }
+            Job::Language(new) => {
+                // Only one model is in memory at a time.
+                if new != language {
+                    (language, engine) = (new, None);
+                }
+                continue;
+            }
+            _ => {}
         }
         let loaded = match engine.take() {
             Some(e) => Ok(e),
-            None => Engine::load(&model_dir),
+            None => Engine::load(&model_dir, language),
         };
         match (job, loaded) {
-            (Job::Close(_), _) => unreachable!("handled above"),
+            (Job::Close(_) | Job::Language(_), _) => unreachable!("handled above"),
             (Job::Preload, loaded) => engine = loaded.ok(),
-            (Job::Transcribe(samples, reply), Ok(e)) => {
+            (Job::Transcribe(samples, reply), Ok(mut e)) => {
                 let _ = reply.send(e.transcribe(&samples));
                 engine = Some(e);
             }
@@ -369,35 +389,34 @@ impl Splitter {
     }
 }
 
+enum Model {
+    English(OfflineRecognizer),
+    Hinglish(WhisperState),
+}
+
 struct Engine {
-    recognizer: OfflineRecognizer,
+    model: Model,
     vad: VoiceActivityDetector,
 }
 
 impl Engine {
-    fn load(dir: &Path) -> Result<Self> {
-        let path = |f: &str| Some(dir.join(f).to_string_lossy().into_owned());
-        let mut config = OfflineRecognizerConfig::default();
-        config.model_config.transducer.encoder = path(model::ENCODER);
-        config.model_config.transducer.decoder = path(model::DECODER);
-        config.model_config.transducer.joiner = path(model::JOINER);
-        config.model_config.model_type = Some("nemo_transducer".into());
-        config.model_config.tokens = path(model::TOKENS);
-        config.model_config.num_threads = 4;
+    fn load(dir: &Path, language: Language) -> Result<Self> {
         Ok(Self {
-            recognizer: OfflineRecognizer::create(&config)
-                .context("could not load the speech model")?,
+            model: match language {
+                Language::English => Model::English(load_english(dir)?),
+                Language::Hinglish => Model::Hinglish(load_hinglish(dir)?),
+            },
             vad: voice_detector(dir, MAX_CLIP_SECONDS)?,
         })
     }
 
     /// Returns nothing if nobody spoke.
-    fn transcribe(&self, samples: &[f32]) -> Reply {
-        let piece = |range: Range<usize>| {
+    fn transcribe(&mut self, samples: &[f32]) -> Reply {
+        let speech = self.find_speech(samples);
+        let mut piece = |range: Range<usize>| {
             let text = self.recognize(&samples[range.clone()])?;
             Ok(Piece { range, text })
         };
-        let speech = self.find_speech(samples);
         // Short clips go in whole, so nothing at the edges can be lost.
         if !speech.is_empty() && samples.len() <= MAX_CLIP {
             return Ok(vec![piece(0..samples.len())?]);
@@ -425,15 +444,59 @@ impl Engine {
         speech
     }
 
-    fn recognize(&self, samples: &[f32]) -> Result<String> {
-        let stream = self.recognizer.create_stream();
+    fn recognize(&mut self, samples: &[f32]) -> Result<String> {
+        let recognizer = match &mut self.model {
+            Model::English(recognizer) => recognizer,
+            Model::Hinglish(state) => return read_hinglish(state, samples),
+        };
+        let stream = recognizer.create_stream();
         stream.accept_waveform(SAMPLE_RATE, samples);
-        self.recognizer.decode(&stream);
+        recognizer.decode(&stream);
         let result = stream
             .get_result()
             .ok_or_else(|| anyhow!("the speech model returned nothing"))?;
         Ok(result.text.trim().to_string())
     }
+}
+
+fn load_english(dir: &Path) -> Result<OfflineRecognizer> {
+    let path = |f: &str| Some(dir.join(f).to_string_lossy().into_owned());
+    let mut config = OfflineRecognizerConfig::default();
+    config.model_config.transducer.encoder = path(model::ENCODER);
+    config.model_config.transducer.decoder = path(model::DECODER);
+    config.model_config.transducer.joiner = path(model::JOINER);
+    config.model_config.model_type = Some("nemo_transducer".into());
+    config.model_config.tokens = path(model::TOKENS);
+    config.model_config.num_threads = 4;
+    OfflineRecognizer::create(&config).context("could not load the speech model")
+}
+
+fn load_hinglish(dir: &Path) -> Result<WhisperState> {
+    // Sends whisper.cpp's messages nowhere; it prints dozens.
+    whisper_rs::install_logging_hooks();
+    let mut params = WhisperContextParameters::default();
+    params.flash_attn(true);
+    WhisperContext::new_with_params(dir.join(model::HINGLISH), params)
+        .and_then(|context| context.create_state())
+        .context("could not load the Hinglish model")
+}
+
+/// Whisper writes no capitals or full stops here: its training text had none.
+fn read_hinglish(state: &mut WhisperState, samples: &[f32]) -> Result<String> {
+    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    // This model was taught to write Hindi in English letters as if English.
+    params.set_language(Some("en"));
+    params.set_n_threads(4);
+    params.set_no_timestamps(true);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_special(false);
+    // Whisper listens to 30 seconds however short the clip. Half of that fits
+    // our clips and takes half the time; less makes it repeat itself.
+    params.set_audio_ctx((samples.len() as i32 / 320 + 16).max(768));
+    state.full(params, samples)?;
+    let text: String = state.as_iter().map(|part| part.to_string()).collect();
+    Ok(text.trim().to_string())
 }
 
 /// Joins neighbouring stretches of speech up to the longest clip allowed: the
@@ -463,7 +526,7 @@ pub mod tests {
         static DIR: OnceLock<PathBuf> = OnceLock::new();
         DIR.get_or_init(|| {
             let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-model");
-            model::install(&dir, |_| {}).unwrap();
+            model::install(&dir, Language::Hinglish, |_| {}).unwrap();
             dir
         })
     }
@@ -629,12 +692,37 @@ pub mod tests {
     }
 
     #[test]
+    fn switches_to_hinglish_and_back() {
+        let transcriber = Transcriber::new(model_dir().into());
+        for language in [Language::Hinglish, Language::English] {
+            transcriber.set_language(language);
+            let start = Instant::now();
+            transcriber.preload();
+            let speech = speak(
+                "switch",
+                16_000,
+                "Please send the signed contract to the finance team.",
+            );
+            let text = transcriber.transcribe(speech).unwrap();
+            println!(
+                "{language:?}, loading included: {:?}: {text}",
+                start.elapsed()
+            );
+            // Only the Hinglish model leaves out the full stop.
+            assert_eq!(text.ends_with('.'), language == Language::English);
+            for word in ["contract", "finance", "team"] {
+                assert!(text.contains(word), "missing {word:?} in {text:?}");
+            }
+        }
+    }
+
+    #[test]
     fn transcribes_generated_speech() {
         let start = Instant::now();
-        let engine = Engine::load(model_dir()).unwrap();
+        let mut engine = Engine::load(model_dir(), Language::English).unwrap();
         println!("load: {:?}", start.elapsed());
 
-        let run = |audio: Audio| {
+        let mut run = |audio: Audio| {
             let seconds = audio.samples.len() as f32 / audio.sample_rate as f32;
             let start = Instant::now();
             let samples = Converter::default().convert(audio).unwrap();
