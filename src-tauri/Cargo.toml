@@ -40,3 +40,8 @@ winreg = "0.56"
 [profile.release]
 lto = "thin"
 strip = true
+
+# Without this, whisper.cpp's build script sets Windows options for one kind of
+# build and then makes another, which doesn't link.
+[profile.dev.build-override]
+debug-assertions = false
