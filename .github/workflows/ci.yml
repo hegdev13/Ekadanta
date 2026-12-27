@@ -15,6 +15,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: src-tauri }
+      # The cache drops the library this one downloads, but not the note that it is there.
+      - run: cargo clean -p sherpa-onnx-sys && cargo clean --release -p sherpa-onnx-sys
+        working-directory: src-tauri
+        shell: bash
       - run: cargo clippy --all-targets -- -D warnings
         working-directory: src-tauri
       - run: cargo test -- --nocapture

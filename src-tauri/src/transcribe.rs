@@ -19,8 +19,9 @@ const UNLOAD_AFTER: Duration = Duration::from_secs(5 * 60);
 /// Clips longer than this are split at pauses; the model is built for short clips.
 const MAX_CLIP_SECONDS: usize = 15;
 const MAX_CLIP: usize = MAX_CLIP_SECONDS * SAMPLE_RATE as usize;
-/// Shortest wait between two readings of a dictation in progress.
+/// Shortest and longest wait between two readings of a dictation in progress.
 const MIN_REST: Duration = Duration::from_millis(250);
+const MAX_REST: Duration = Duration::from_millis(600);
 /// Audio kept on each side of detected speech; the detector reacts slightly late.
 const PADDING: usize = SAMPLE_RATE as usize / 5;
 
@@ -174,7 +175,8 @@ impl Live {
                     }
                     self.reading = None;
                     // Rest longer than the work took, to go easy on the battery.
-                    self.next = Instant::now() + (took * 3).max(MIN_REST);
+                    // The first reading can include loading the model.
+                    self.next = Instant::now() + (took * 3).clamp(MIN_REST, MAX_REST);
                 }
             }
         }
