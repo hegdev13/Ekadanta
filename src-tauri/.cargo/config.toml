@@ -1,0 +1,4 @@
+# On Windows, sherpa-onnx comes built with the static C runtime, so everything
+# else, whisper.cpp included, has to use it too.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
