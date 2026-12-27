@@ -14,7 +14,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-        with: { workspaces: src-tauri }
+        # Change the prefix after changing how whisper.cpp is built.
+        with: { workspaces: src-tauri, prefix-key: v1 }
       # The cache empties the folder this library downloads to but keeps the
       # folder, which the library takes to mean that the download is done.
       - run: |

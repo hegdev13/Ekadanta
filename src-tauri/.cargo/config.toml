@@ -2,3 +2,9 @@
 # else, whisper.cpp included, has to use it too.
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# For whisper.cpp. After changing these, run `cargo clean -p whisper-rs-sys`.
+[env]
+CMAKE_PROJECT_INCLUDE = { value = "whisper.cmake", relative = true }
+# Don't tune it to the computer it is built on: the app has to run on others.
+GGML_NATIVE = "OFF"
