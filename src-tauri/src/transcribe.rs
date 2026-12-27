@@ -33,6 +33,9 @@ const MEETING_PAUSE: usize = 2 * SAMPLE_RATE as usize;
 const MEETING_CLIP: usize = 25 * SAMPLE_RATE as usize;
 /// How much more speech is worth reading a clip again before it is complete.
 const MEETING_DRAFT: usize = 8 * SAMPLE_RATE as usize;
+/// How sure the English model is of its words, on average, when it hears
+/// English: about -0.13. On Hinglish it is about -0.5, even if half is English.
+const SURE: f32 = -0.25;
 
 /// Samples the voice detector looks at in one go.
 const WINDOW: usize = 512;
@@ -262,7 +265,7 @@ fn worker(model_dir: PathBuf, jobs: Receiver<Job>) {
                 return;
             }
             Job::Language(new) => {
-                // Only one model is in memory at a time.
+                // English alone needs far less memory.
                 if new != language {
                     (language, engine) = (new, None);
                 }
@@ -471,22 +474,20 @@ impl Splitter {
     }
 }
 
-enum Model {
-    English(OfflineRecognizer),
-    Hinglish(WhisperState),
-}
-
 struct Engine {
-    model: Model,
+    english: OfflineRecognizer,
+    /// For speech the English model is unsure of, if the user chose Hinglish.
+    hinglish: Option<WhisperState>,
     vad: VoiceActivityDetector,
 }
 
 impl Engine {
     fn load(dir: &Path, language: Language) -> Result<Self> {
         Ok(Self {
-            model: match language {
-                Language::English => Model::English(load_english(dir)?),
-                Language::Hinglish => Model::Hinglish(load_hinglish(dir)?),
+            english: load_english(dir)?,
+            hinglish: match language {
+                Language::English => None,
+                Language::Hinglish => Some(load_hinglish(dir)?),
             },
             vad: voice_detector(dir, MAX_CLIP_SECONDS)?,
         })
@@ -529,17 +530,18 @@ impl Engine {
     }
 
     fn recognize(&mut self, samples: &[f32]) -> Result<String> {
-        let recognizer = match &mut self.model {
-            Model::English(recognizer) => recognizer,
-            Model::Hinglish(state) => return read_hinglish(state, samples),
-        };
-        let stream = recognizer.create_stream();
+        let stream = self.english.create_stream();
         stream.accept_waveform(SAMPLE_RATE, samples);
-        recognizer.decode(&stream);
+        self.english.decode(&stream);
         let result = stream
             .get_result()
             .ok_or_else(|| anyhow!("the speech model returned nothing"))?;
-        Ok(result.text.trim().to_string())
+        let sure = &result.ys_log_probs;
+        let is_english = sure.iter().sum::<f32>() > SURE * sure.len() as f32;
+        match &mut self.hinglish {
+            Some(state) if !is_english => read_hinglish(state, samples),
+            _ => Ok(result.text.trim().to_string()),
+        }
     }
 }
 
@@ -584,9 +586,11 @@ fn read_hinglish(state: &mut WhisperState, samples: &[f32]) -> Result<String> {
     params.set_print_progress(false);
     params.set_print_realtime(false);
     params.set_print_special(false);
-    // Whisper listens to 30 seconds however short the clip. Half of that fits
-    // our clips and takes half the time; less makes it repeat itself.
-    params.set_audio_ctx((samples.len() as i32 / 320 + 16).max(768));
+    // Whisper listens to 30 seconds however short the clip. Half of that takes
+    // half the time, but it writes nonsense if the clip does not fit well.
+    if samples.len() <= MAX_CLIP {
+        params.set_audio_ctx(768);
+    }
     state.full(params, samples)?;
     let text: String = state.as_iter().map(|part| part.to_string()).collect();
     Ok(text.trim().to_string())
@@ -839,28 +843,25 @@ pub mod tests {
     }
 
     #[test]
-    fn switches_to_hinglish_and_back() {
+    fn reads_each_language_with_its_own_model() {
         let transcriber = Transcriber::new(model_dir().into());
-        for language in [Language::Hinglish, Language::English] {
+        let read = |language, text| {
             transcriber.set_language(language);
+            let speech = speak("languages", 16_000, text);
             let start = Instant::now();
-            transcriber.preload();
-            let speech = speak(
-                "switch",
-                16_000,
-                "Please send the signed contract to the finance team.",
-            );
             let text = transcriber.transcribe(speech).unwrap();
-            println!(
-                "{language:?}, loading included: {:?}: {text}",
-                start.elapsed()
-            );
-            // Only the Hinglish model leaves out the full stop.
-            assert_eq!(text.ends_with('.'), language == Language::English);
-            for word in ["contract", "finance", "team"] {
-                assert!(text.contains(word), "missing {word:?} in {text:?}");
-            }
+            println!("{language:?} in {:?}: {text}", start.elapsed());
+            text
+        };
+        let english = "Please send the signed contract to the finance team.";
+        let hindi = "Mujhe lagta hai ki hum log kal office mein milenge, aur phir baat karenge.";
+        for language in [Language::Hinglish, Language::English] {
+            // Only the English model writes full stops.
+            let text = read(language, english);
+            assert!(text.ends_with("finance team."), "{text:?}");
         }
+        let text = read(Language::Hinglish, hindi);
+        assert!(!text.ends_with('.') && text.contains("office"), "{text:?}");
         transcriber.close();
     }
 

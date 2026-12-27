@@ -14,7 +14,7 @@ To find your last dictations again, turn on **Keep** in the Ekadanta window. The
 
 **Meetings:** when a call starts, Ekadanta offers to take notes. You can also press **Take notes** on its **Meetings** page. It notices calls by asking the system which app is using the microphone; turn that off in **Settings**. It transcribes your microphone ("Me") and the computer's sound ("Them"). On a Mac, in the Zoom app, it writes the name of whoever is speaking instead of "Them". Your notes and the transcript stay in the app, on the **Meetings** page, where you can read, copy or delete them. You can give them a title afterwards. Wear headphones, or the other side can appear twice. Tell people you're transcribing; in some places the law requires it.
 
-**Hinglish:** choose it under **Language** in **Settings** to write mixed Hindi and English in English letters, in dictation and in meetings. It is less accurate than English, writes no punctuation and is a little slower. The first use can take 15 seconds to get ready. On Windows it needs a processor with AVX2, which most have had since 2013.
+**Hinglish:** choose it under **Language** in **Settings** if you mix Hindi and English, in dictation or in meetings. Hindi is written in English letters, without punctuation, and is less accurate and a little slower. English is still read by the English model. The first use can take 15 seconds to get ready. On Windows it needs a processor with AVX2, which most have had since 2013.
 
 The first launch downloads the English speech model (108 MB), and choosing Hinglish downloads another 175 MB. After that, Ekadanta works offline.
 
