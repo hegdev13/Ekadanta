@@ -1,18 +1,25 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod calls;
 mod dictation;
+mod history;
 mod meeting;
 mod model;
 mod overlay;
+mod permissions;
+mod settings;
+mod shortcut;
 mod tidy;
 mod transcribe;
 
-use audio::MicrophoneSetting;
-use dictation::{Event, Events, ModeSetting};
+use calls::Offers;
+use dictation::Events;
+use history::History;
 use meeting::Meetings;
 use overlay::Placement;
 use serde::Serialize;
+use settings::Store;
 use std::{
     fs,
     path::PathBuf,
@@ -29,7 +36,7 @@ use tauri::{
     tray::TrayIconBuilder,
     AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, ShortcutState};
+use tauri_plugin_autostart::ManagerExt;
 use transcribe::Transcriber;
 
 const TRAY: &str = "main";
@@ -118,7 +125,8 @@ impl App for AppHandle {
             }
             let window = WebviewWindowBuilder::new(&app, "main", WebviewUrl::default())
                 .title("Ekadanta")
-                .inner_size(560.0, 680.0)
+                .inner_size(760.0, 600.0)
+                .min_inner_size(620.0, 420.0)
                 .build();
             match window {
                 Ok(window) => {
@@ -127,6 +135,10 @@ impl App for AppHandle {
                     window.on_window_event(move |event| {
                         if let WindowEvent::Destroyed = event {
                             overlay::hide(&handle);
+                            // In case it closed while recording a new one.
+                            if let Err(e) = shortcut::resume(&handle) {
+                                eprintln!("shortcut: {e}");
+                            }
                         }
                     });
                     app.rest_pill();
@@ -164,6 +176,21 @@ fn retry_install(app: AppHandle) {
     install_model(app);
 }
 
+#[tauri::command]
+fn opens_at_login(app: AppHandle) -> Result<bool, String> {
+    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_at_login(app: AppHandle, open: bool) -> Result<(), String> {
+    let autolaunch = app.autolaunch();
+    match open {
+        true => autolaunch.enable(),
+        false => autolaunch.disable(),
+    }
+    .map_err(|e| e.to_string())
+}
+
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "macos")]
     app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -185,26 +212,26 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         transcriber.clone(),
     ));
     app.manage(Placement::load(data_dir.join("pill")));
-    app.manage(ModeSetting::load(data_dir.join("dictation-mode")));
-    app.manage(MicrophoneSetting::load(data_dir.join("microphone")));
+    app.manage(Store::load(data_dir.join("settings.json")));
+    app.manage(History::load(data_dir.join("dictations.json")));
+    app.manage(Offers::default());
+    app.manage(transcriber.clone());
 
-    let closing = transcriber.clone();
     let open = MenuItem::with_id(app, "open", "Open Ekadanta", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     TrayIconBuilder::with_id(TRAY)
         .icon_templated(IDLE)
         .tooltip("Ekadanta")
         .menu(&Menu::with_items(app, &[&open, &quit])?)
-        .on_menu_event(move |app, event| match event.id().as_ref() {
+        .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => app.show_window(),
             "quit" => {
                 // Finishing a meeting can take a moment; keep the interface alive.
-                let (app, transcriber) = (app.clone(), closing.clone());
+                let app = app.clone();
                 thread::spawn(move || {
                     if let Err(e) = meeting::stop(&app) {
                         eprintln!("meeting: {e}");
                     }
-                    transcriber.close();
                     app.exit(0);
                 });
             }
@@ -212,25 +239,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         })
         .build(app)?;
 
-    let events = dictation::start(handle.clone(), transcriber);
-    app.manage(Events(Mutex::new(events.clone())));
-    let shortcut = tauri_plugin_global_shortcut::Shortcut::new(
-        Some(Modifiers::CONTROL | Modifiers::SHIFT),
-        Code::Space,
-    );
-    let registered = app
-        .global_shortcut()
-        .on_shortcut(shortcut, move |_, _, event| {
-            let _ = events.send(match event.state {
-                ShortcutState::Pressed => Event::Pressed,
-                ShortcutState::Released => Event::Released,
-            });
-        });
-    if let Err(e) = registered {
-        handle.report_error(&anyhow::anyhow!(
-            "Another app is already using Ctrl+Shift+Space ({e})"
-        ));
+    app.manage(Events::new(dictation::start(handle.clone(), transcriber)));
+    if let Err(e) = shortcut::resume(&handle) {
+        handle.report_error(&e);
     }
+    calls::watch(handle.clone());
 
     #[cfg(target_os = "macos")]
     {
@@ -252,34 +265,49 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_autostart::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             status,
             retry_install,
             audio::microphones,
-            audio::set_microphone,
+            settings::settings,
+            settings::change_settings,
+            shortcut::record_shortcut,
+            shortcut::set_shortcut,
+            history::dictations,
+            history::delete_dictations,
+            history::copy_text,
+            permissions::permissions,
+            permissions::allow,
+            opens_at_login,
+            open_at_login,
+            calls::current_offer,
+            calls::answer_offer,
             overlay::drag_pill,
             overlay::pill_edge,
             dictation::dismiss_pill,
-            dictation::dictation_mode,
-            dictation::set_dictation_mode,
             meeting::start_meeting,
             meeting::edit_meeting,
             meeting::stop_meeting,
             meeting::current_meeting,
+            meeting::unnamed_meeting,
+            meeting::name_meeting,
             meeting::past_meetings,
             meeting::open_meeting
         ])
         .setup(setup)
         .build(tauri::generate_context!())
         .expect("could not start Ekadanta")
-        .run(|_app, event| match event {
+        .run(|app, event| match event {
             // Closing the window leaves the app in the tray; Quit passes an exit code.
             RunEvent::ExitRequested {
                 api, code: None, ..
             } => api.prevent_exit(),
+            // However the app quits, the model must not be working at the time.
+            RunEvent::Exit => app.state::<Transcriber>().close(),
             // Opening the app again while it is running.
             #[cfg(target_os = "macos")]
-            RunEvent::Reopen { .. } => _app.show_window(),
+            RunEvent::Reopen { .. } => app.show_window(),
             _ => {}
         });
 }

@@ -2,8 +2,10 @@
 //! keeps a Markdown file with the user's notes and a timestamped transcript.
 
 use crate::{
-    audio::{MicrophoneSetting, Recording, Source},
+    audio::{Recording, Source},
     dictation::MICROPHONE_BLOCKED,
+    permissions::{access, Access, Permission},
+    settings::Store,
     transcribe::{Clip, Splitter, Transcriber},
     App,
 };
@@ -53,7 +55,6 @@ struct Meeting {
     file: PathBuf,
     started: DateTime<Local>,
     clock: Instant,
-    title: String,
     notes: String,
     lines: Vec<Line>,
     warning: Option<String>,
@@ -63,7 +64,6 @@ struct Meeting {
 /// What the window shows.
 #[derive(Clone, Serialize)]
 pub struct Snapshot {
-    title: String,
     notes: String,
     elapsed: u64,
     lines: Vec<Line>,
@@ -71,13 +71,12 @@ pub struct Snapshot {
 }
 
 impl Meeting {
-    fn new(folder: &Path, title: &str) -> Self {
+    fn new(folder: &Path) -> Self {
         let started = Local::now();
         Self {
             file: folder.join(started.format("%Y-%m-%d %H.%M.%S.md").to_string()),
             started,
             clock: Instant::now(),
-            title: one_line(title),
             notes: String::new(),
             lines: Vec::new(),
             warning: None,
@@ -93,12 +92,8 @@ impl Meeting {
     }
 
     fn markdown(&self) -> String {
-        let title = match self.title.as_str() {
-            "" => "Meeting",
-            title => title,
-        };
-        let date = self.started.format("%-d %B %Y, %H:%M");
-        let mut text = format!("# {title}\n\n{date}\n");
+        let began = self.started.format("%-d %B %Y, %H:%M");
+        let mut text = format!("# Meeting\n\n{began} to {}\n", Local::now().format("%H:%M"));
         if !self.notes.trim().is_empty() {
             text += &format!("\n## Notes\n\n{}\n", self.notes.trim());
         }
@@ -110,25 +105,34 @@ impl Meeting {
         text
     }
 
-    /// Replaces the file in one step, so a crash never leaves half a meeting.
     fn save(&mut self) -> Result<()> {
-        let part = self.file.with_extension("part");
-        fs::write(&part, self.markdown())
-            .and_then(|()| fs::rename(&part, &self.file))
-            .with_context(|| format!("could not save {}", self.file.display()))?;
+        replace(&self.file, &self.markdown())?;
         self.unsaved = false;
         Ok(())
     }
 
     fn snapshot(&self) -> Snapshot {
         Snapshot {
-            title: self.title.clone(),
             notes: self.notes.clone(),
             elapsed: self.clock.elapsed().as_secs(),
             lines: self.lines.clone(),
             warning: self.warning.clone(),
         }
     }
+}
+
+/// Writes the file in one step, so a crash never leaves half a meeting.
+fn replace(file: &Path, text: &str) -> Result<()> {
+    let part = file.with_extension("part");
+    fs::write(&part, text)
+        .and_then(|()| fs::rename(&part, file))
+        .with_context(|| format!("could not save {}", file.display()))
+}
+
+/// The meeting's text with another title on its first line.
+fn renamed(text: &str, title: &str) -> String {
+    let rest = text.split_once('\n').map_or("", |(_, rest)| rest);
+    format!("# {title}\n{rest}")
 }
 
 fn one_line(text: &str) -> String {
@@ -199,6 +203,8 @@ pub struct Meetings {
     model_dir: PathBuf,
     transcriber: Transcriber,
     active: Mutex<Option<Active>>,
+    /// The file of the last meeting, until the user names it or declines.
+    unnamed: Mutex<Option<String>>,
 }
 
 impl Meetings {
@@ -208,11 +214,24 @@ impl Meetings {
             model_dir,
             transcriber,
             active: Mutex::new(None),
+            unnamed: Mutex::new(None),
         }
+    }
+
+    /// Only ever a file directly inside the meetings folder.
+    fn path(&self, file: &str) -> Result<PathBuf> {
+        if Path::new(file).file_name() != Some(OsStr::new(file)) || !file.ends_with(".md") {
+            bail!("That isn't a meeting");
+        }
+        Ok(self.folder.join(file))
     }
 }
 
-fn start(app: &AppHandle, title: &str) -> Result<Snapshot> {
+pub fn is_running(app: &AppHandle) -> bool {
+    app.state::<Meetings>().active.lock().unwrap().is_some()
+}
+
+pub fn start(app: &AppHandle) -> Result<Snapshot> {
     if !app.model_ready() {
         bail!("The speech model is still downloading");
     }
@@ -223,7 +242,8 @@ fn start(app: &AppHandle, title: &str) -> Result<Snapshot> {
     }
 
     // On a call the headset is awake already, and is what the others hear.
-    let microphone = app.state::<MicrophoneSetting>().source(Source::Microphone);
+    let settings = app.state::<Store>().get();
+    let microphone = Source::chosen(settings.microphone, Source::Microphone);
     let mut me = Side::new(Speaker::Me, microphone, &meetings.model_dir)?;
     let them = Side::new(Speaker::Them, Source::Computer, &meetings.model_dir)?;
     me.recording =
@@ -231,7 +251,7 @@ fn start(app: &AppHandle, title: &str) -> Result<Snapshot> {
 
     fs::create_dir_all(&meetings.folder)
         .with_context(|| format!("could not create {}", meetings.folder.display()))?;
-    let mut meeting = Meeting::new(&meetings.folder, title);
+    let mut meeting = Meeting::new(&meetings.folder);
     meeting.save()?;
     let snapshot = meeting.snapshot();
 
@@ -240,6 +260,7 @@ fn start(app: &AppHandle, title: &str) -> Result<Snapshot> {
     let (app, shared) = (app.clone(), meeting.clone());
     let transcriber = meetings.transcriber.clone();
     app.set_recording(true);
+    let _ = app.emit("meeting", &snapshot);
     let thread = thread::spawn(move || {
         let result = run(&app, &shared, &transcriber, [me, them], stopped);
         app.set_recording(false);
@@ -250,6 +271,7 @@ fn start(app: &AppHandle, title: &str) -> Result<Snapshot> {
         stop,
         thread,
     });
+    *meetings.unnamed.lock().unwrap() = None;
     Ok(snapshot)
 }
 
@@ -276,7 +298,8 @@ fn run(
         let [me, them] = &sides;
         let mut now = if !me.heard && elapsed > 5.0 {
             Some(MICROPHONE_BLOCKED.to_string())
-        } else if !them.heard && elapsed > 30.0 {
+        } else if !them.heard && (elapsed > 30.0 || access(Permission::Computer) == Access::Denied)
+        {
             Some(NO_COMPUTER_AUDIO.to_string())
         } else {
             None
@@ -331,10 +354,15 @@ fn write_down(
 
 /// Ends the meeting, if there is one, once its last words are saved.
 pub fn stop(app: &AppHandle) -> Result<()> {
-    let active = app.state::<Meetings>().active.lock().unwrap().take();
+    let meetings = app.state::<Meetings>();
+    let active = meetings.active.lock().unwrap().take();
     let Some(active) = active else { return Ok(()) };
     let _ = active.stop.send(());
     let result = active.thread.join();
+    let file = active.meeting.lock().unwrap().file.clone();
+    *meetings.unnamed.lock().unwrap() = file
+        .file_name()
+        .and_then(|name| Some(name.to_str()?.to_string()));
     let _ = app.emit("meeting", None::<Snapshot>);
     result.map_err(|_| anyhow!("the recording stopped unexpectedly"))?
 }
@@ -344,8 +372,8 @@ fn text(error: anyhow::Error) -> String {
 }
 
 #[tauri::command(async)]
-pub fn start_meeting(app: AppHandle, title: String) -> Result<Snapshot, String> {
-    start(&app, &title).map_err(text)
+pub fn start_meeting(app: AppHandle) -> Result<Snapshot, String> {
+    start(&app).map_err(text)
 }
 
 #[tauri::command(async)]
@@ -354,10 +382,9 @@ pub fn stop_meeting(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn edit_meeting(meetings: State<Meetings>, title: String, notes: String) {
+pub fn edit_meeting(meetings: State<Meetings>, notes: String) {
     if let Some(active) = &*meetings.active.lock().unwrap() {
         let mut meeting = active.meeting.lock().unwrap();
-        meeting.title = one_line(&title);
         meeting.notes = notes;
         meeting.unsaved = true;
     }
@@ -371,10 +398,30 @@ pub fn current_meeting(meetings: State<Meetings>) -> Option<Snapshot> {
         .map(|a| a.meeting.lock().unwrap().snapshot())
 }
 
+/// The file of the last meeting, while it waits for a name.
+#[tauri::command]
+pub fn unnamed_meeting(meetings: State<Meetings>) -> Option<String> {
+    meetings.unnamed.lock().unwrap().clone()
+}
+
+/// An empty title leaves the meeting as it is.
+#[tauri::command(async)]
+pub fn name_meeting(meetings: State<Meetings>, file: String, title: String) -> Result<(), String> {
+    let title = one_line(&title);
+    if !title.is_empty() {
+        let path = meetings.path(&file).map_err(text)?;
+        let saved = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        replace(&path, &renamed(&saved, &title)).map_err(text)?;
+    }
+    *meetings.unnamed.lock().unwrap() = None;
+    Ok(())
+}
+
 #[derive(Serialize)]
 pub struct Past {
     file: String,
     title: String,
+    date: String,
 }
 
 /// Saved meetings, newest first.
@@ -387,9 +434,11 @@ pub fn past_meetings(meetings: State<Meetings>) -> Vec<Past> {
         .filter(|entry| entry.path().extension() == Some(OsStr::new("md")))
         .filter_map(|entry| {
             let text = fs::read_to_string(entry.path()).ok()?;
+            let mut lines = text.lines();
             Some(Past {
                 file: entry.file_name().into_string().ok()?,
-                title: text.lines().next()?.trim_start_matches("# ").to_string(),
+                title: lines.next()?.trim_start_matches("# ").to_string(),
+                date: lines.nth(1).unwrap_or_default().to_string(),
             })
         })
         .collect();
@@ -399,12 +448,8 @@ pub fn past_meetings(meetings: State<Meetings>) -> Vec<Past> {
 
 #[tauri::command(async)]
 pub fn open_meeting(meetings: State<Meetings>, file: String) -> Result<(), String> {
-    // Only ever open a file directly inside the meetings folder.
-    if Path::new(&file).file_name() != Some(OsStr::new(&file)) || !file.ends_with(".md") {
-        return Err("That isn't a meeting".into());
-    }
-    tauri_plugin_opener::open_path(meetings.folder.join(file), None::<&str>)
-        .map_err(|e| e.to_string())
+    let path = meetings.path(&file).map_err(text)?;
+    tauri_plugin_opener::open_path(path, None::<&str>).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -424,7 +469,7 @@ mod tests {
     fn writes_notes_and_both_sides_in_time_order() {
         let folder = std::env::temp_dir().join(format!("ekadanta-meeting-{}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
-        let mut meeting = Meeting::new(&folder, "  Budget\nreview ");
+        let mut meeting = Meeting::new(&folder);
         meeting.notes = "- Ask about March\n".into();
         meeting.add(line(3, Speaker::Me, "Hello."));
         meeting.add(line(3725, Speaker::Me, "Goodbye."));
@@ -434,7 +479,10 @@ mod tests {
         let saved = fs::read_to_string(&meeting.file).unwrap();
         let files = fs::read_dir(&folder).unwrap().count();
         fs::remove_dir_all(&folder).unwrap();
-        assert!(saved.starts_with("# Budget review\n\n"));
+        let year = Local::now().format("%Y, ").to_string();
+        assert!(saved.starts_with("# Meeting\n\n") && saved.contains(&year));
+        let named = renamed(&saved, &one_line("  Budget\nreview "));
+        assert_eq!(named, saved.replacen("Meeting", "Budget review", 1));
         assert!(saved.ends_with(
             "\n## Notes\n\n- Ask about March\n\n## Transcript\n\n\
              **Me** (00:03): Hello.\n\n**Them** (01:05): Hi there.\n\n**Me** (1:02:05): Goodbye.\n"

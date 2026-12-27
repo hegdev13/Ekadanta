@@ -23,6 +23,8 @@ window.__TAURI__.event.listen("pill", ({ payload: { state, level, text, edge, of
   if (words.textContent !== text) words.textContent = text;
 });
 
+// The dot turns into a cross while the pointer is near it.
+window.__TAURI__.event.listen("near", ({ payload }) => (close.className = payload ? "near" : ""));
 close.onclick = () => invoke("dismiss_pill");
 
 // Only the meter drags, so the cross stays clickable.

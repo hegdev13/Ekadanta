@@ -6,17 +6,19 @@ Local speech to text for Mac and Windows. Dictate into any app, or transcribe a 
 
 ## Use it
 
-**Dictate:** hold **Ctrl+Shift+Space**, speak English, then let go. To press once to start and again to finish instead, change **Shortcut** in the Ekadanta window. A small pill shows your words as you speak, and the finished text is typed into the active app without hesitations such as "um". The pill's cross cancels a dictation. To move the pill, open Ekadanta from the menu bar or tray and drag it to any screen edge.
+**Dictate:** hold **Ctrl+Shift+Space**, speak English, then let go. In **Settings** you can choose another shortcut, or press once to start and again to finish. A small pill shows your words as you speak, and the finished text is typed into the active app without hesitations such as "um". Its dot is green while it listens. Point at the dot to get a cross, which cancels the dictation, as Esc does. To move the pill, open Ekadanta from the menu bar or tray and drag it to any screen edge.
 
-With Bluetooth headphones, dictation uses the computer's own microphone, which starts at once instead of after a second or two. Choose another under **Microphone** in the Ekadanta window.
+With Bluetooth headphones, dictation uses the computer's own microphone, which starts at once instead of after a second or two. Choose another under **Microphone** in **Settings**.
 
-**Meetings:** open Ekadanta and press **Start meeting**. It transcribes your microphone ("Me") and the computer's sound ("Them"), and saves your notes and the transcript as Markdown in the `Ekadanta` folder in your home folder. Wear headphones, or the other side can appear twice. Tell people you're transcribing; in some places the law requires it.
+To find your last dictations again, turn on **Keep** in the Ekadanta window. They are saved only on your computer.
+
+**Meetings:** when a call starts, Ekadanta offers to take notes. You can also press **Take notes** on its **Meetings** page. It notices calls by asking the system which app is using the microphone; turn that off in **Settings**. It transcribes your microphone ("Me") and the computer's sound ("Them"), and saves your notes and the transcript as Markdown in the `Ekadanta` folder in your home folder, named by date and time. You can give them a title afterwards. Wear headphones, or the other side can appear twice. Tell people you're transcribing; in some places the law requires it.
 
 - The first launch downloads the speech model (108 MB). After that, Ekadanta works offline.
 
 ## Permissions
 
-macOS asks for each one the first time it is needed. If you build Ekadanta yourself, a rebuild can leave an old approval that looks on but no longer works: remove Ekadanta from that list and add it again.
+macOS asks for each one the first time it is needed, and **Settings** shows where each one stands. If you build Ekadanta yourself, a rebuild can leave an old approval that looks on but no longer works: remove Ekadanta from that list and add it again.
 
 | Permission | Used for | Without it |
 |---|---|---|

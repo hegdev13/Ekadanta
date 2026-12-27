@@ -3,8 +3,11 @@
 //! Or, in toggle mode, press it once to start and again to stop.
 
 use crate::{
-    audio::{loudness, MicrophoneSetting, Recording, Source},
+    audio::{loudness, Recording, Source},
+    history,
     overlay::{self, State},
+    settings::{Mode, Store},
+    shortcut,
     tidy::tidy,
     transcribe::{Live, Transcriber},
     App, Status,
@@ -12,10 +15,7 @@ use crate::{
 use anyhow::{bail, Result};
 use arboard::Clipboard;
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
-use serde::{Deserialize, Serialize};
 use std::{
-    fs,
-    path::PathBuf,
     sync::{
         mpsc::{channel, RecvTimeoutError, Sender},
         Mutex,
@@ -24,6 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager, State as Managed};
+use tauri_plugin_global_shortcut::Modifiers;
 
 /// How often the pill updates.
 const TICK: Duration = Duration::from_millis(70);
@@ -54,49 +55,33 @@ const TYPING_BLOCKED: &str = "Your text is on the clipboard. To let Ekadanta typ
 #[cfg(windows)]
 const TYPING_BLOCKED: &str = "Ekadanta couldn't type here. Your text is on the clipboard";
 
-#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Mode {
-    /// Listen while the shortcut is held.
-    Hold,
-    /// Press once to start and again to stop.
-    Toggle,
-}
-
-/// The chosen mode, remembered between launches.
-pub struct ModeSetting {
-    file: PathBuf,
-    mode: Mutex<Mode>,
-}
-
-impl ModeSetting {
-    pub fn load(file: PathBuf) -> Self {
-        let mode = match fs::read_to_string(&file).as_deref() {
-            Ok("Toggle") => Mode::Toggle,
-            _ => Mode::Hold,
-        };
-        Self {
-            file,
-            mode: Mutex::new(mode),
-        }
-    }
-}
-
 pub enum Event {
     Pressed,
     Released,
-    /// The pill's cross was clicked.
+    /// The pill's cross was clicked, or Esc was pressed.
     Dismissed,
 }
 
-/// Lets the pill's cross reach the dictation thread.
-pub struct Events(pub Mutex<Sender<Event>>);
+/// Reaches the dictation thread.
+pub struct Events(Mutex<Sender<Event>>);
+
+impl Events {
+    pub fn new(sender: Sender<Event>) -> Self {
+        Self(Mutex::new(sender))
+    }
+
+    pub fn send(&self, event: Event) {
+        let _ = self.0.lock().unwrap().send(event);
+    }
+}
 
 /// A dictation in progress.
 struct Session {
     source: Source,
     recording: Recording,
     live: Live,
+    /// Whether to read the words out while they are being said.
+    live_words: bool,
     began: Instant,
     checked: Instant,
     /// Whether the microphone has started sending sound.
@@ -108,13 +93,14 @@ struct Session {
 }
 
 impl Session {
-    fn start(source: Source, transcriber: &Transcriber) -> Result<Self> {
+    fn start(source: Source, live_words: bool, transcriber: &Transcriber) -> Result<Self> {
         // The microphone comes first, so no words are missed.
         let recording = Recording::start(source.clone())?;
         Ok(Self {
             source,
             recording,
             live: Live::new(transcriber.clone()),
+            live_words,
             began: Instant::now(),
             checked: Instant::now(),
             awake: false,
@@ -122,6 +108,14 @@ impl Session {
             loudest: 0.0,
             let_go: false,
         })
+    }
+
+    /// The words so far, if they should be shown.
+    fn text(&mut self) -> String {
+        match self.live_words {
+            true => self.live.text(),
+            false => String::new(),
+        }
     }
 
     fn collect(&mut self) {
@@ -227,15 +221,15 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Event> {
                         app.show_window();
                         continue;
                     }
-                    let source = app
-                        .state::<MicrophoneSetting>()
-                        .source(Source::QuickMicrophone);
-                    match Session::start(source, &transcriber) {
+                    let settings = app.state::<Store>().get();
+                    let source = Source::chosen(settings.microphone, Source::QuickMicrophone);
+                    match Session::start(source, settings.live_words, &transcriber) {
                         Ok(new) => {
                             notice = None;
                             app.set_status(Status::Ready); // clears an earlier error
                             app.set_recording(true);
                             show(&app, session.insert(new));
+                            shortcut::listen_for_escape(&app, true);
                         }
                         Err(e) => app.report_error(&e),
                     }
@@ -243,7 +237,7 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Event> {
                 Event::Released => {
                     // Toggling stops on the second release, not the second
                     // press, so the keys are up before any text is typed.
-                    let mode = *app.state::<ModeSetting>().mode.lock().unwrap();
+                    let mode = app.state::<Store>().get().mode;
                     if let Some(session) = &mut session {
                         let first = !std::mem::replace(&mut session.let_go, true);
                         if mode == Mode::Toggle && first {
@@ -253,8 +247,9 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Event> {
                     let Some(mut done) = session.take() else {
                         continue;
                     };
+                    shortcut::listen_for_escape(&app, false);
                     app.set_recording(false);
-                    let _ = overlay::show(&app, State::Transcribing, &done.live.text());
+                    let _ = overlay::show(&app, State::Transcribing, &done.text());
                     match done.finish() {
                         Ok(text) if text.is_empty() => {
                             let _ = overlay::show(&app, State::NoSpeech, "");
@@ -262,7 +257,9 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Event> {
                         }
                         Ok(text) => {
                             app.rest_pill();
-                            if let Err(e) = insert(&app, text) {
+                            let typed = insert(&app, &text);
+                            history::add(&app, &text);
+                            if let Err(e) = typed {
                                 app.report_error(&e);
                             }
                         }
@@ -275,6 +272,7 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Event> {
                 Event::Dismissed => {
                     notice = None;
                     if session.take().is_some() {
+                        shortcut::listen_for_escape(&app, false);
                         app.set_recording(false);
                         app.rest_pill();
                     } else {
@@ -293,7 +291,7 @@ fn show(app: &AppHandle, session: &mut Session) {
         true => State::Listening(session.level),
         false => State::Starting,
     };
-    if let Err(e) = overlay::show(app, state, &session.live.text()) {
+    if let Err(e) = overlay::show(app, state, &session.text()) {
         eprintln!("pill: {e:#}");
     }
 }
@@ -301,20 +299,21 @@ fn show(app: &AppHandle, session: &mut Session) {
 /// The pill's cross: throws away the dictation in progress, or hides the pill.
 #[tauri::command]
 pub fn dismiss_pill(events: Managed<Events>) {
-    let _ = events.0.lock().unwrap().send(Event::Dismissed);
+    events.send(Event::Dismissed);
 }
 
 /// Types into the active app. The clipboard is left alone, because macOS asks
 /// for permission before an app may read it. If typing isn't allowed yet, the
 /// text goes to the clipboard instead.
-fn insert(app: &AppHandle, mut text: String) -> Result<()> {
+fn insert(app: &AppHandle, text: &str) -> Result<()> {
     // So the next dictation doesn't run into this one.
-    text.push(' ');
+    let text = format!("{text} ");
+    let held = shortcut::modifiers(app);
     // macOS only allows keyboard layout lookups on the main thread.
     let (tx, rx) = channel();
     let typed = text.clone();
     app.run_on_main_thread(move || {
-        let _ = tx.send(type_text(&typed));
+        let _ = tx.send(type_text(&typed, held));
     })?;
     if let Err(e) = rx.recv()? {
         Clipboard::new()?.set_text(text)?;
@@ -323,38 +322,18 @@ fn insert(app: &AppHandle, mut text: String) -> Result<()> {
     Ok(())
 }
 
-fn type_text(text: &str) -> Result<()> {
+/// The shortcut's own keys may still be down, so those in `held` are let go.
+fn type_text(text: &str, held: Modifiers) -> Result<()> {
     let mut enigo = Enigo::new(&Settings::default())?;
-    // The shortcut's own keys may still be down.
-    enigo.key(Key::Shift, Direction::Release)?;
-    enigo.key(Key::Control, Direction::Release)?;
-    Ok(enigo.text(text)?)
-}
-
-#[tauri::command]
-pub fn dictation_mode(setting: Managed<ModeSetting>) -> Mode {
-    *setting.mode.lock().unwrap()
-}
-
-#[tauri::command]
-pub fn set_dictation_mode(setting: Managed<ModeSetting>, mode: Mode) -> Result<(), String> {
-    *setting.mode.lock().unwrap() = mode;
-    fs::write(&setting.file, format!("{mode:?}")).map_err(|e| e.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn remembers_the_mode() {
-        let file = std::env::temp_dir().join(format!("ekadanta-mode-{}", std::process::id()));
-        let load = || *ModeSetting::load(file.clone()).mode.lock().unwrap();
-        assert_eq!(load(), Mode::Hold, "the default");
-        for mode in [Mode::Toggle, Mode::Hold] {
-            fs::write(&file, format!("{mode:?}")).unwrap();
-            assert_eq!(load(), mode);
+    for (modifier, key) in [
+        (Modifiers::SHIFT, Key::Shift),
+        (Modifiers::CONTROL, Key::Control),
+        (Modifiers::ALT, Key::Alt),
+        (Modifiers::SUPER, Key::Meta),
+    ] {
+        if held.contains(modifier) {
+            enigo.key(key, Direction::Release)?;
         }
-        fs::remove_file(&file).unwrap();
     }
+    Ok(enigo.text(text)?)
 }

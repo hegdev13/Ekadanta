@@ -7,16 +7,10 @@ use cpal::{
     Device, DeviceId, ErrorKind, FromSample, Sample, SampleFormat, SizedSample, Stream,
     SupportedStreamConfig,
 };
-use serde::Serialize;
-use std::{
-    fs,
-    path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
 };
-use tauri::State;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Source {
@@ -33,6 +27,12 @@ pub enum Source {
 }
 
 impl Source {
+    /// The microphone picked in the window, if any, or else `automatic`.
+    pub fn chosen(id: Option<String>, automatic: Source) -> Source {
+        let id = id.and_then(|id| id.parse().ok());
+        id.map_or(automatic, Source::Chosen)
+    }
+
     fn device(&self) -> Result<Device> {
         let host = cpal::default_host();
         let default = || host.default_input_device().context("no microphone found");
@@ -99,59 +99,15 @@ fn connects_by(device: &Device, interface: cpal::InterfaceType) -> bool {
         .is_ok_and(|d| d.interface_type() == interface)
 }
 
-/// The microphone picked in the window, or none for automatic. Remembered
-/// between launches.
-pub struct MicrophoneSetting {
-    file: PathBuf,
-    chosen: Mutex<Option<DeviceId>>,
-}
-
-impl MicrophoneSetting {
-    pub fn load(file: PathBuf) -> Self {
-        let chosen = fs::read_to_string(&file).ok().and_then(|s| s.parse().ok());
-        Self {
-            file,
-            chosen: Mutex::new(chosen),
-        }
-    }
-
-    /// The microphone to use, given which one automatic stands for.
-    pub fn source(&self, automatic: Source) -> Source {
-        let chosen = self.chosen.lock().unwrap().clone();
-        chosen.map_or(automatic, Source::Chosen)
-    }
-}
-
-#[derive(Serialize)]
-pub struct Microphones {
-    chosen: Option<String>,
-    /// Identifier and name of each one connected.
-    all: Vec<(String, String)>,
-}
-
+/// Identifier and name of each microphone connected.
 #[tauri::command(async)]
-pub fn microphones(setting: State<MicrophoneSetting>) -> Microphones {
+pub fn microphones() -> Vec<(String, String)> {
     let devices = cpal::default_host().input_devices();
-    Microphones {
-        chosen: setting
-            .chosen
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|id| id.to_string()),
-        all: devices
-            .into_iter()
-            .flatten()
-            .filter_map(|d| Some((d.id().ok()?.to_string(), d.to_string())))
-            .collect(),
-    }
-}
-
-/// An empty identifier means automatic.
-#[tauri::command(async)]
-pub fn set_microphone(setting: State<MicrophoneSetting>, id: String) -> Result<(), String> {
-    *setting.chosen.lock().unwrap() = id.parse().ok();
-    fs::write(&setting.file, id).map_err(|e| e.to_string())
+    devices
+        .into_iter()
+        .flatten()
+        .filter_map(|d| Some((d.id().ok()?.to_string(), d.to_string())))
+        .collect()
 }
 
 pub struct Recording {
@@ -289,16 +245,12 @@ mod tests {
     }
 
     #[test]
-    fn remembers_the_microphone() {
-        use super::{MicrophoneSetting, Source};
-        let file = std::env::temp_dir().join(format!("ekadanta-mic-{}", std::process::id()));
-        let load = || MicrophoneSetting::load(file.clone()).source(Source::QuickMicrophone);
-        assert_eq!(load(), Source::QuickMicrophone, "the default");
+    fn uses_the_chosen_microphone() {
+        use super::Source;
         let id = super::DeviceId::new(cpal::default_host().id(), "a: microphone");
-        std::fs::write(&file, id.to_string()).unwrap();
-        assert_eq!(load(), Source::Chosen(id));
-        std::fs::write(&file, "").unwrap();
-        assert_eq!(load(), Source::QuickMicrophone);
-        std::fs::remove_file(&file).unwrap();
+        let chosen = |saved| Source::chosen(saved, Source::QuickMicrophone);
+        assert_eq!(chosen(None), Source::QuickMicrophone);
+        assert_eq!(chosen(Some("nonsense".into())), Source::QuickMicrophone);
+        assert_eq!(chosen(Some(id.to_string())), Source::Chosen(id));
     }
 }

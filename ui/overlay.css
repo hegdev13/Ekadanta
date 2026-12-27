@@ -7,9 +7,14 @@ body { display: flex; gap: 8px; align-items: center; font: 14px/1.4 system-ui, s
 i { --level: .16; width: 4px; height: 24px; border-radius: 2px; background: #ff9a6b; transform: scaleY(var(--level)); transition: transform 90ms linear; }
 span { display: none; font-size: 13px; white-space: nowrap; }
 #close { flex: none; width: 26px; height: 26px; margin-right: 6px; padding: 8px; box-sizing: border-box; border: 0; border-radius: 50%; background: transparent; }
-#close:hover { background: #ffffff2e; }
-#close svg { display: block; stroke: #ffffffb0; stroke-width: 1.6; stroke-linecap: round; }
-#close:hover svg { stroke: #fff; }
+/* A dot, green while listening, that turns into a cross when the pointer is near. */
+#close { display: grid; place-items: center; }
+#close b { width: 10px; height: 10px; border-radius: 50%; background: #ffffff66; }
+.listening #close b { background: #34d058; }
+#close svg { display: none; stroke: #fff; stroke-width: 1.6; stroke-linecap: round; }
+#close.near { background: #ffffff2e; }
+#close.near b { display: none; }
+#close.near svg { display: block; }
 .idle #meter { cursor: grab; }
 .idle #meter:active { cursor: grabbing; }
 .idle i, .starting i, .transcribing i { background: #ffffffb0; }

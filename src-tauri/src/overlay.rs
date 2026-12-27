@@ -5,21 +5,24 @@
 
 use anyhow::{Context, Result};
 use serde::Serialize;
-use std::{fs, path::PathBuf, str::FromStr, sync::Mutex};
+use std::{fs, path::PathBuf, str::FromStr, sync::Mutex, thread, time::Duration};
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder,
+    WebviewWindowBuilder, Wry,
 };
 
 const LABEL: &str = "overlay";
 const LENGTH: f64 = 132.0;
 const THICKNESS: f64 = 40.0;
 const MARGIN: f64 = 16.0;
-/// The end of the pill that holds the cross.
-const CROSS: f64 = 34.0;
+/// The end of the pill that holds the dot, which turns into a cross when the
+/// pointer comes near.
+const CROSS: f64 = 44.0;
 /// Room for the bubble: beside an upright pill, or above or below a flat one.
 const BUBBLE_WIDTH: f64 = 340.0;
 const BUBBLE_HEIGHT: f64 = 96.0;
+/// How often to look where the pointer is.
+const POINTER_TICK: Duration = Duration::from_millis(80);
 /// Enough words to fill the bubble.
 const MAX_TEXT: usize = 240;
 
@@ -38,11 +41,11 @@ pub enum State {
 
 /// A usable screen area in logical pixels, clear of the Dock or taskbar.
 #[derive(Clone, Copy, Debug)]
-struct Area {
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
+pub struct Area {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 impl Area {
@@ -192,8 +195,15 @@ impl FromStr for Spot {
 pub struct Placement {
     file: PathBuf,
     spot: Mutex<Spot>,
+    shown: Mutex<Shown>,
+}
+
+#[derive(Default)]
+struct Shown {
     /// The screen the pill is on, and whether there is room for the bubble.
-    shown: Mutex<Option<(Area, bool)>>,
+    on: Option<(Area, bool)>,
+    /// Whether a thread is following the pointer.
+    followed: bool,
 }
 
 impl Placement {
@@ -202,7 +212,7 @@ impl Placement {
         Self {
             file,
             spot: Mutex::new(saved.unwrap_or(Spot::DEFAULT)),
-            shown: Mutex::new(None),
+            shown: Mutex::default(),
         }
     }
 }
@@ -210,13 +220,13 @@ impl Placement {
 /// `text` is what has been said so far.
 pub fn show(app: &AppHandle, state: State, text: &str) -> Result<()> {
     let placement = app.state::<Placement>();
-    let (screen, x, y) = pointer(app)?;
     let spot = *placement.spot.lock().unwrap();
     let roomy = !matches!(state, State::Idle);
-    let shown = *placement.shown.lock().unwrap();
+    let shown = placement.shown.lock().unwrap().on;
     let (area, window) = match (app.get_webview_window(LABEL), shown) {
         (Some(window), Some((area, was_roomy))) if was_roomy == roomy => (area, window),
         (window, _) => {
+            let (screen, _, _) = pointer(app)?;
             let frame = match roomy {
                 true => spot.with_bubble(screen),
                 false => spot.pill(screen),
@@ -230,18 +240,51 @@ pub fn show(app: &AppHandle, state: State, text: &str) -> Result<()> {
             };
             #[cfg(target_os = "macos")]
             window.show()?;
-            *placement.shown.lock().unwrap() = Some((screen, roomy));
+            let mut shown = placement.shown.lock().unwrap();
+            shown.on = Some((screen, roomy));
+            if !std::mem::replace(&mut shown.followed, true) {
+                follow_pointer(app.clone());
+            }
             (screen, window)
         }
     };
-    // Everything but the cross lets clicks through to the app underneath.
-    let clickable = !roomy || spot.cross(area).contains(x, y);
-    window.set_ignore_cursor_events(!clickable)?;
     let offset = match (roomy, spot.edge) {
         (true, Edge::Top | Edge::Bottom) => spot.pill(area).x - spot.with_bubble(area).x,
         _ => 0.0,
     };
     send(&window, state, text, spot, offset)
+}
+
+/// Turns the dot into a cross while the pointer is near it. Everything else lets
+/// clicks through to the app underneath, except when the pill can be dragged.
+/// The page can't do this itself: it hears nothing while clicks pass through.
+fn follow_pointer(app: AppHandle) {
+    thread::spawn(move || {
+        let placement = app.state::<Placement>();
+        let mut last = None;
+        loop {
+            let (area, roomy) = {
+                let mut shown = placement.shown.lock().unwrap();
+                match shown.on {
+                    Some(on) => on,
+                    None => {
+                        shown.followed = false;
+                        return;
+                    }
+                }
+            };
+            let cross = placement.spot.lock().unwrap().cross(area);
+            let near = pointer(&app).is_ok_and(|(_, x, y)| cross.contains(x, y));
+            if let Some(window) = app.get_webview_window(LABEL) {
+                if last != Some((near, roomy)) {
+                    let _ = window.set_ignore_cursor_events(roomy && !near);
+                    let _ = window.emit_to(LABEL, "near", near);
+                    last = Some((near, roomy));
+                }
+            }
+            thread::sleep(POINTER_TICK);
+        }
+    });
 }
 
 fn send(window: &WebviewWindow, state: State, text: &str, spot: Spot, offset: f64) -> Result<()> {
@@ -272,7 +315,7 @@ pub fn hide(app: &AppHandle) {
     let Some(window) = app.get_webview_window(LABEL) else {
         return;
     };
-    *app.state::<Placement>().shown.lock().unwrap() = None;
+    app.state::<Placement>().shown.lock().unwrap().on = None;
     // Keeping the window makes the pill appear at once next time. On Windows,
     // showing a hidden window again could take the keyboard from another app.
     #[cfg(target_os = "macos")]
@@ -317,14 +360,22 @@ fn drag(app: &AppHandle, window: &WebviewWindow, dropped: bool) -> Result<Edge> 
     place(window, frame)?;
     let placement = app.state::<Placement>();
     *placement.spot.lock().unwrap() = spot;
-    *placement.shown.lock().unwrap() = Some((area, false));
+    placement.shown.lock().unwrap().on = Some((area, false));
     fs::write(&placement.file, format!("{:?} {}", spot.edge, spot.along))?;
     Ok(spot.edge)
 }
 
 fn build(app: &AppHandle, frame: Area) -> Result<WebviewWindow> {
-    let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("overlay.html".into()))
+    let page = WebviewUrl::App("overlay.html".into());
+    let builder = WebviewWindowBuilder::new(app, LABEL, page)
         .title("Ekadanta pill")
+        .visible(cfg!(windows));
+    float(builder, frame)
+}
+
+/// Finishes a window that floats above the others and never takes the keyboard.
+pub fn float(builder: WebviewWindowBuilder<Wry, AppHandle>, frame: Area) -> Result<WebviewWindow> {
+    let window = builder
         .inner_size(frame.width, frame.height)
         .position(frame.x, frame.y)
         .decorations(false)
@@ -337,7 +388,6 @@ fn build(app: &AppHandle, frame: Area) -> Result<WebviewWindow> {
         .accept_first_mouse(true)
         .focusable(false)
         .focused(false)
-        .visible(cfg!(windows))
         .build()?;
     #[cfg(target_os = "macos")]
     float_over_full_screen_apps(&window)?;
@@ -345,7 +395,7 @@ fn build(app: &AppHandle, frame: Area) -> Result<WebviewWindow> {
 }
 
 /// The screen area under the pointer, and the pointer's position on it.
-fn pointer(app: &AppHandle) -> Result<(Area, f64, f64)> {
+pub fn pointer(app: &AppHandle) -> Result<(Area, f64, f64)> {
     let pointer = app.cursor_position()?;
     let primary = app.primary_monitor()?.context("no screen found")?;
     // macOS looks screens up in logical points, and scales the pointer by the

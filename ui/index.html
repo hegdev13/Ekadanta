@@ -3,43 +3,104 @@
 <meta charset="utf-8">
 <title>Ekadanta</title>
 <link rel="stylesheet" href="style.css">
+<nav aria-label="Pages">
+  <button data-page="home">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="1.5" width="5" height="8" rx="2.5"/><path d="M3 7.5a5 5 0 0 0 10 0M8 12.5v2"/></svg>Home</button>
+  <button data-page="meetings">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="6" cy="5" r="2.5"/><path d="M1.5 13.5a4.5 4.5 0 0 1 9 0M10.5 2.8a2.5 2.5 0 0 1 0 4.4M12 9.6a4.5 4.5 0 0 1 2.5 3.9"/></svg>Meetings<span id="recording" hidden><span class="sr">, recording</span></span></button>
+  <button data-page="settings">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5h7M12.5 4.5h2M1.5 11.5h2M7.5 11.5h7"/><circle cx="10.5" cy="4.5" r="2"/><circle cx="5.5" cy="11.5" r="2"/></svg>Settings</button>
+</nav>
 <main>
-  <p id="status" role="status"></p>
+  <div role="status"><p id="status" hidden></p></div>
   <progress id="progress" max="100" hidden aria-label="Speech model download"></progress>
   <button id="retry" hidden>Try again</button>
 
-  <section>
+  <section id="home" hidden>
+    <h1>Dictate anywhere</h1>
+    <p id="how"></p>
+    <div id="missing"></div>
+
+    <div class="row heading">
+      <h2>Recent dictations</h2>
+      <label class="inline"><input type="checkbox" switch data-setting="keepDictations"> Keep</label>
+      <select data-setting="keepLast" aria-label="How many to keep">
+        <option value="5">Last 5</option>
+        <option value="10">Last 10</option>
+        <option value="15">Last 15</option>
+        <option value="20">Last 20</option>
+        <option value="">All</option>
+      </select>
+    </div>
+    <p id="empty" class="quiet"></p>
+    <ul id="dictations" class="list"></ul>
+    <button id="forget" class="plain" hidden>Delete all</button>
+  </section>
+
+  <section id="meetings" hidden>
     <div class="row">
-      <input id="title" placeholder="Meeting title" aria-label="Meeting title">
-      <button id="start" class="primary">Start meeting</button>
+      <h1>Meetings</h1>
       <span id="clock" hidden></span>
+      <button id="start" class="primary">Take notes</button>
       <button id="stop" hidden>Stop</button>
     </div>
     <p id="warning" class="error" role="alert" hidden></p>
-    <p id="hint" class="quiet">Transcribes your microphone and this computer's sound. Wear headphones so lines don't appear twice, and tell people you're transcribing.</p>
+    <p id="hint" class="quiet">Writes down your microphone and this computer's sound. Wear headphones so lines don't appear twice, and tell people you're transcribing.</p>
+    <form id="naming" class="card" hidden>
+      <label for="title">Your notes are saved. Give them a name?</label>
+      <div class="row">
+        <input id="title" placeholder="Meeting" autocomplete="off">
+        <button class="primary">Save</button>
+        <button type="button" id="skip">Skip</button>
+      </div>
+    </form>
     <div id="live" hidden>
-      <textarea id="notes" placeholder="Your notes" aria-label="Your notes"></textarea>
+      <textarea id="notes" placeholder="Your own notes" aria-label="Your own notes"></textarea>
       <div id="transcript" tabindex="0" aria-label="Live transcript"></div>
     </div>
+    <ul id="past" class="list"></ul>
   </section>
 
-  <section id="past-section" hidden>
-    <h2>Past meetings</h2>
-    <ul id="past"></ul>
-  </section>
+  <section id="settings" hidden>
+    <h1>Settings</h1>
+    <h2>Dictation</h2>
+    <div class="row line">
+      <span>Shortcut</span>
+      <span id="keys" class="keys"></span>
+      <button id="record">Change</button>
+    </div>
+    <p id="record-error" class="error" role="alert" hidden></p>
+    <div class="row line">
+      <label for="mode">When you use it</label>
+      <select id="mode" data-setting="mode">
+        <option value="toggle">Press to start, press again to finish</option>
+        <option value="hold">Hold to speak, let go to finish</option>
+      </select>
+    </div>
+    <div class="row line">
+      <label for="microphone">Microphone
+        <small>Automatic avoids Bluetooth microphones while dictating, because they start slowly.</small></label>
+      <select id="microphone" data-setting="microphone"></select>
+    </div>
+    <div class="row line">
+      <label for="live-words">Show words while speaking</label>
+      <input type="checkbox" switch id="live-words" data-setting="liveWords">
+    </div>
 
-  <section>
-    <h2>Dictate anywhere</h2>
-    <p>Press <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>Space</kbd> and speak. The pill shows your words as you talk, and they're typed into the active app when you finish.</p>
-    <fieldset>
-      <legend>Shortcut</legend>
-      <label><input type="radio" name="mode" value="hold"> Hold to speak, let go to finish</label>
-      <label><input type="radio" name="mode" value="toggle"> Press to start, press again to finish</label>
-    </fieldset>
-    <label for="microphone" class="heading">Microphone</label>
-    <select id="microphone"></select>
-    <p class="quiet">Automatic uses this computer's own microphone when Bluetooth headphones are connected, because it starts sooner. Meetings use your default microphone unless you choose one here.</p>
-    <p class="quiet">Drag the pill to any screen edge. Its cross cancels a dictation without typing, or hides the pill. Start speaking once the bars turn orange.</p>
+    <h2>General</h2>
+    <div class="row line">
+      <label for="offer">Offer to take notes when a call starts
+        <small>Checks which app is using the microphone. It doesn't listen.</small></label>
+      <input type="checkbox" switch id="offer" data-setting="offerNotes">
+    </div>
+    <div class="row line">
+      <label for="login">Open at login</label>
+      <input type="checkbox" switch id="login">
+    </div>
+
+    <h2>Permissions</h2>
+    <div id="permissions"></div>
+    <p class="quiet">Drag the pill to any screen edge while this window is open. Its dot is green while it listens; point at the dot to get a cross.</p>
   </section>
 </main>
 <script src="main.js"></script>

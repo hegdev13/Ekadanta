@@ -1,6 +1,28 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const $ = (id) => document.getElementById(id);
+const isMac = navigator.platform.startsWith("Mac");
+
+function element(tag, text = "", className = "") {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  node.className = className;
+  return node;
+}
+
+// Pages
+
+const tabs = [...document.querySelectorAll("nav button")];
+function go(page) {
+  tabs.forEach((tab) => {
+    const current = tab.dataset.page === page;
+    if (current) tab.setAttribute("aria-current", "page");
+    else tab.removeAttribute("aria-current");
+    $(tab.dataset.page).hidden = !current;
+  });
+  if (page !== "settings") stopRecording();
+}
+tabs.forEach((tab) => (tab.onclick = () => go(tab.dataset.page)));
 
 // Setup and dictation status
 
@@ -23,24 +45,172 @@ const showError = (error) => showStatus({ kind: "error", value: error });
 $("retry").onclick = () => invoke("retry_install");
 listen("status", (event) => showStatus(event.payload)).then(() => invoke("status").then(showStatus));
 
-// Hold or toggle
+// Settings: each control names the setting it changes
 
-const modes = [...document.getElementsByName("mode")];
-const showMode = () => invoke("dictation_mode").then((mode) => modes.forEach((m) => (m.checked = m.value === mode)));
-modes.forEach((m) => (m.onchange = () => invoke("set_dictation_mode", { mode: m.value }).catch(showError)));
-showMode();
+let settings;
+const controls = [...document.querySelectorAll("[data-setting]")];
 
-// Microphone
+function showSettings() {
+  for (const control of controls) {
+    const value = settings[control.dataset.setting];
+    if (control.type === "checkbox") control.checked = value;
+    else control.value = value ?? "";
+  }
+  $("keys").replaceChildren(...keyCaps(settings.shortcut));
+  $("how").replaceChildren(
+    settings.mode === "hold" ? "Hold " : "Press ",
+    ...keyCaps(settings.shortcut),
+    settings.mode === "hold" ? " in any app, speak, and let go." : " in any app, speak, and press it again.",
+    " Esc cancels.",
+  );
+  showDictations();
+}
+
+for (const control of controls) {
+  control.onchange = async () => {
+    const name = control.dataset.setting;
+    let value = control.type === "checkbox" ? control.checked : control.value || null;
+    if (name === "keepLast" && value) value = Number(value);
+    settings[name] = value;
+    await invoke("change_settings", { settings }).catch(showError);
+    showSettings();
+  };
+}
 
 async function showMicrophones() {
-  const { chosen, all } = await invoke("microphones");
+  const all = await invoke("microphones");
+  const chosen = settings.microphone;
   const options = [["", "Automatic"], ...all];
   if (chosen && !all.some(([id]) => id === chosen)) options.push([chosen, "Your choice (not connected)"]);
-  $("microphone").replaceChildren(...options.map(([id, name]) => new Option(name, id, false, id === (chosen ?? ""))));
+  $("microphone").replaceChildren(...options.map(([id, name]) => new Option(name, id)));
+  $("microphone").value = chosen ?? "";
 }
-$("microphone").onchange = () => invoke("set_microphone", { id: $("microphone").value }).catch(showError);
-window.addEventListener("focus", showMicrophones); // devices come and go
-showMicrophones();
+
+$("login").onchange = () => invoke("open_at_login", { open: $("login").checked }).catch((error) => {
+  $("login").checked = !$("login").checked;
+  showError(error);
+});
+
+// Recording a new shortcut
+
+const names = isMac
+  ? { control: "Control", alt: "Option", shift: "Shift", super: "Command" }
+  : { control: "Ctrl", alt: "Alt", shift: "Shift", super: "Win" };
+const keyName = (key) => names[key] ?? key.replace(/^(Key|Digit)/, "").replace(/([a-z])([A-Z])/g, "$1 $2");
+const keyCaps = (shortcut) => shortcut.split("+").map((key) => element("kbd", keyName(key)));
+
+let recording = false;
+
+async function startRecording() {
+  recording = true;
+  $("record").textContent = "Cancel";
+  $("record-error").hidden = true;
+  $("keys").textContent = "Press the new shortcut";
+  await invoke("record_shortcut", { recording: true }).catch(showError);
+}
+
+async function stopRecording() {
+  if (!recording) return;
+  recording = false;
+  $("record").textContent = "Change";
+  $("keys").replaceChildren(...keyCaps(settings.shortcut));
+  await invoke("record_shortcut", { recording: false }).catch(showError);
+}
+
+$("record").onclick = () => (recording ? stopRecording() : startRecording());
+window.addEventListener("blur", stopRecording);
+window.addEventListener("keydown", async (event) => {
+  if (!recording || event.repeat) return;
+  event.preventDefault();
+  if (event.code === "Escape") return stopRecording();
+  const held = [["control", event.ctrlKey], ["alt", event.altKey], ["shift", event.shiftKey], ["super", event.metaKey]]
+    .filter(([, down]) => down).map(([name]) => name);
+  if (/^(Control|Alt|Shift|Meta|OS|Fn|CapsLock)/.test(event.code)) {
+    $("keys").replaceChildren(...held.map((key) => element("kbd", keyName(key))));
+    return;
+  }
+  const shortcut = [...held, event.code].join("+");
+  try {
+    await invoke("set_shortcut", { shortcut });
+    settings.shortcut = shortcut;
+    recording = false;
+    $("record").textContent = "Change";
+    $("record-error").hidden = true;
+    showSettings();
+  } catch (error) {
+    $("keys").textContent = "Press the new shortcut";
+    $("record-error").textContent = error;
+    $("record-error").hidden = false;
+  }
+}, true);
+
+// Recent dictations
+
+const sameDay = (a, b) => a.toDateString() === b.toDateString();
+function when(seconds) {
+  const date = new Date(seconds * 1000);
+  const time = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return sameDay(date, new Date()) ? `Today, ${time}` : `${date.toLocaleDateString([], { day: "numeric", month: "short" })}, ${time}`;
+}
+
+async function showDictations() {
+  const all = await invoke("dictations");
+  const { keepDictations } = settings;
+  $("empty").hidden = keepDictations && all.length > 0;
+  $("empty").textContent = keepDictations
+    ? "Your next dictation will appear here."
+    : "Turn on Keep to find your last dictations here. They're saved only on this computer.";
+  $("forget").hidden = !all.length;
+  $("dictations").replaceChildren(...all.map(({ at, text }) => {
+    const [item, body, copy] = [element("li"), element("div"), element("button", "Copy")];
+    body.append(element("p", text, "text"), element("time", when(at)));
+    copy.onclick = async () => {
+      await invoke("copy_text", { text }).then(() => (copy.textContent = "Copied"), showError);
+      setTimeout(() => (copy.textContent = "Copy"), 1200);
+    };
+    item.append(body, copy);
+    return item;
+  }));
+}
+
+$("forget").onclick = () => invoke("delete_dictations").catch(showError).then(showDictations);
+
+// Permissions, checked again and again because they change outside the app
+
+const uses = {
+  microphone: ["Microphone", "To hear you."],
+  typing: ["Typing for you", isMac ? "Called Device Control and Data Access, or Accessibility before macOS 27." : ""],
+  computer: ["Computer sound", "To write down the other side of a call. Not needed for dictation."],
+};
+const answers = { allowed: "Allowed", denied: "Not allowed", unasked: "Not asked yet", unknown: "Can't tell" };
+let known = "";
+
+function permissionRow([permission, access]) {
+  const [name, why] = uses[permission];
+  const [row, label] = [element("div", "", "row line"), element("span", name)];
+  let hint = why;
+  if (permission === "typing" && access === "denied") {
+    hint += " If Ekadanta is already switched on there, remove it with the minus button and add it again.";
+  }
+  label.append(element("small", hint));
+  row.append(label, element("span", answers[access], `access ${access}`));
+  if (access !== "allowed") {
+    const button = element("button", access === "unasked" ? "Allow" : "Open settings");
+    button.onclick = () => invoke("allow", { permission }).catch(showError).then(showPermissions);
+    row.append(button);
+  }
+  return row;
+}
+
+async function showPermissions() {
+  const all = await invoke("permissions");
+  if (JSON.stringify(all) === known) return;
+  known = JSON.stringify(all);
+  $("permissions").replaceChildren(...all.map(permissionRow));
+  const needed = all.filter(([permission, access]) => permission !== "computer" && (access === "denied" || access === "unasked"));
+  $("missing").replaceChildren(...needed.map(permissionRow));
+}
+setInterval(() => document.hidden || showPermissions(), 2000);
 
 // Meetings
 
@@ -52,16 +222,13 @@ function time(seconds) {
   return h ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
 
-function showMeeting(meeting) {
+async function showMeeting(meeting) {
   const opening = meeting && startedAt === null;
-  if (opening || !meeting) {
-    // Never overwrite these while the user may be typing in them.
-    $("title").value = meeting?.title ?? "";
-    $("notes").value = meeting?.notes ?? "";
-  }
+  // Never overwrite these while the user may be typing in them.
+  if (opening || !meeting) $("notes").value = meeting?.notes ?? "";
   startedAt = meeting ? Date.now() - meeting.elapsed * 1000 : null;
-  $("start").hidden = $("hint").hidden = !!meeting;
-  $("stop").hidden = $("clock").hidden = $("live").hidden = !meeting;
+  $("start").hidden = $("hint").hidden = $("past").hidden = !!meeting;
+  $("stop").hidden = $("clock").hidden = $("live").hidden = $("recording").hidden = !meeting;
   $("start").disabled = $("stop").disabled = false;
   $("stop").textContent = "Stop";
   $("warning").hidden = !meeting?.warning;
@@ -71,36 +238,63 @@ function showMeeting(meeting) {
   const box = $("transcript");
   const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 20;
   box.replaceChildren(...(meeting?.lines ?? []).map(({ at, speaker, text }) => {
-    const [line, when, who] = ["p", "time", "b"].map((tag) => document.createElement(tag));
-    when.textContent = time(at);
-    who.textContent = speaker;
-    line.append(when, who, text);
+    const line = element("p");
+    line.append(element("time", time(at)), element("b", speaker), text);
     return line;
   }));
   if (meeting && !meeting.lines.length) box.textContent = "Listening. Words appear after each pause.";
   if (atEnd) box.scrollTop = box.scrollHeight;
-  if (opening || !meeting) showPast();
+
+  if (opening) go("meetings");
+  if (!meeting) {
+    showPast();
+    const file = await invoke("unnamed_meeting");
+    if (startedAt === null) showNaming(file);
+  } else {
+    showNaming(null);
+  }
 }
 
 const tick = () => startedAt !== null && ($("clock").textContent = time((Date.now() - startedAt) / 1000));
 setInterval(tick, 1000);
 
+let unnamed = null; // the file waiting for a name
+
+function showNaming(file) {
+  if (file === unnamed) return;
+  unnamed = file;
+  $("naming").hidden = !file;
+  $("title").value = "";
+  if (file) {
+    go("meetings");
+    $("title").focus();
+  }
+}
+
+async function name(title) {
+  await invoke("name_meeting", { file: unnamed, title }).then(() => showNaming(null), showError);
+  showPast();
+}
+$("naming").onsubmit = (event) => {
+  event.preventDefault();
+  name($("title").value);
+};
+$("skip").onclick = () => name("");
+
 async function showPast() {
   const past = await invoke("past_meetings");
-  $("past-section").hidden = startedAt !== null || !past.length;
-  $("past").replaceChildren(...past.map(({ file, title }) => {
-    const [item, button, date] = ["li", "button", "span"].map((tag) => document.createElement(tag));
-    date.textContent = file.slice(0, 16).replace(".", ":");
-    button.append(title, date);
-    button.onclick = () => invoke("open_meeting", { file }).catch(showError);
-    item.append(button);
+  $("past").replaceChildren(...past.map(({ file, title, date }) => {
+    const [item, body, open] = [element("li"), element("div"), element("button", "Open")];
+    body.append(element("p", title), element("time", date));
+    open.onclick = () => invoke("open_meeting", { file }).catch(showError);
+    item.append(body, open);
     return item;
   }));
 }
 
 $("start").onclick = () => {
   $("start").disabled = true;
-  invoke("start_meeting", { title: $("title").value }).then(showMeeting, (error) => {
+  invoke("start_meeting").then(showMeeting, (error) => {
     $("start").disabled = false;
     showError(error);
   });
@@ -110,7 +304,22 @@ $("stop").onclick = () => {
   $("stop").textContent = "Saving…";
   invoke("stop_meeting").catch(showError);
 };
-$("title").oninput = $("notes").oninput = () => {
-  if (startedAt !== null) invoke("edit_meeting", { title: $("title").value, notes: $("notes").value });
-};
-listen("meeting", (event) => showMeeting(event.payload)).then(() => invoke("current_meeting").then(showMeeting));
+$("notes").oninput = () => startedAt !== null && invoke("edit_meeting", { notes: $("notes").value });
+
+// Start
+
+async function refresh() {
+  showPermissions();
+  showMicrophones(); // devices come and go
+  $("login").checked = await invoke("opens_at_login").catch(() => false);
+}
+
+go("home");
+invoke("settings").then((saved) => {
+  settings = saved;
+  showSettings();
+  refresh();
+  window.addEventListener("focus", refresh);
+  listen("dictations", showDictations);
+  listen("meeting", (event) => showMeeting(event.payload)).then(() => invoke("current_meeting").then(showMeeting));
+});
