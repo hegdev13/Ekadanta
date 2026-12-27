@@ -688,6 +688,7 @@ pub mod tests {
         let mut splitter = Splitter::new(model_dir()).unwrap();
         let pause = |seconds: f32| vec![0.0; (seconds * SAMPLE_RATE as f32) as usize];
         let mut samples = Vec::new();
+        let mut sentences = Vec::new();
         for (text, after) in [
             ("The customers asked for a new price list.", 1.0),
             ("Please send it to the finance team by Friday.", 1.2),
@@ -701,6 +702,7 @@ pub mod tests {
             let start = speech.iter().position(loud).unwrap();
             let end = speech.iter().rposition(loud).unwrap();
             println!("{} samples of silence", speech.len() - (end - start));
+            sentences.push(samples.len()..samples.len() + end - start);
             samples.extend(&speech[start..end]);
             samples.extend(pause(after));
         }
@@ -725,10 +727,20 @@ pub mod tests {
             assert_eq!(whole.1.matches(word).count(), 1, "{word:?} in {whole:?}");
         }
         assert!(whole.0 && last.0 && last.1.contains("Goodbye"));
-        // Cut where another person starts speaking.
-        let second = transcriber.transcribe(clips[1].audio(1..2)).unwrap();
-        assert!(second.contains("finance") && !second.contains("price"));
-        assert!(!second.contains("design"), "{second:?}");
+        // Cut where another person starts speaking. Some voices also pause
+        // within a sentence.
+        let stretches = &clips[1].speech;
+        println!("stretches {stretches:?} of {sentences:?}");
+        let inside = |s: &Range<usize>| sentences[1].contains(&((s.start + s.end) / 2));
+        let first = stretches.iter().position(inside).unwrap();
+        let last = stretches.iter().rposition(inside).unwrap();
+        let second = clips[1].audio(first..last + 1);
+        let second = transcriber.transcribe(second).unwrap();
+        assert!(second.contains("finance"), "{second:?}");
+        assert!(
+            !second.contains("price") && !second.contains("design"),
+            "{second:?}"
+        );
         transcriber.close();
     }
 
