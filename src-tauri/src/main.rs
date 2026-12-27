@@ -329,8 +329,12 @@ fn main() {
             RunEvent::ExitRequested {
                 api, code: None, ..
             } => api.prevent_exit(),
-            // However the app quits, the model must not be working at the time.
-            RunEvent::Exit => app.state::<Transcriber>().close(),
+            // However the app quits, the meeting must be saved, and the model
+            // must not be working at the time.
+            RunEvent::Exit => {
+                meeting::finish(app);
+                app.state::<Transcriber>().close();
+            }
             // Opening the app again while it is running.
             #[cfg(target_os = "macos")]
             RunEvent::Reopen { .. } => app.show_window(),

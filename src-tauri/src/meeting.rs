@@ -319,6 +319,8 @@ impl Side {
 struct Active {
     meeting: Arc<Mutex<Meeting>>,
     stop: Sender<()>,
+    /// Hears when the last words are saved.
+    saved: Receiver<()>,
     thread: JoinHandle<Result<()>>,
 }
 
@@ -381,6 +383,7 @@ pub fn start(app: &AppHandle) -> Result<Snapshot> {
 
     let meeting = Arc::new(Mutex::new(meeting));
     let (stop, stopped) = channel();
+    let (done, saved) = channel();
     let (app, shared) = (app.clone(), meeting.clone());
     let transcriber = meetings.transcriber.clone();
     app.set_recording(true);
@@ -400,12 +403,14 @@ pub fn start(app: &AppHandle) -> Result<Snapshot> {
     });
     let thread = thread::spawn(move || {
         let result = run(&app, &shared, &transcriber, [me, them], stopped);
+        let _ = done.send(());
         app.set_recording(false);
         result
     });
     *active = Some(Active {
         meeting,
         stop,
+        saved,
         thread,
     });
     *meetings.unnamed.lock().unwrap() = None;
@@ -474,10 +479,12 @@ fn write_down(
     speaker: Speaker,
     clips: Vec<Clip>,
 ) {
+    let watched = app.get_webview_window("main").is_some();
     let mut clips = clips.into_iter().peekable();
     while let Some(clip) = clips.next() {
-        // A slow computer can be behind. What follows a draft replaces it.
-        if !clip.complete && clips.peek().is_some() {
+        // Drafts triple the work, so they are only for someone watching. A slow
+        // computer can also be behind, and then what follows replaces them.
+        if !clip.complete && (!watched || clips.peek().is_some()) {
             continue;
         }
         let speech = clip.speech();
@@ -518,6 +525,16 @@ pub fn stop(app: &AppHandle) -> Result<()> {
         .and_then(|name| Some(name.to_str()?.to_string()));
     let _ = app.emit("meeting", None::<Snapshot>);
     result.map_err(|_| anyhow!("the recording stopped unexpectedly"))?
+}
+
+/// Saves the last words of a meeting when the system ends the app. That happens
+/// on the interface's own thread, so unlike `stop` this never waits for it.
+pub fn finish(app: &AppHandle) {
+    let active = app.state::<Meetings>().active.lock().unwrap().take();
+    if let Some(active) = active {
+        let _ = active.stop.send(());
+        let _ = active.saved.recv_timeout(Duration::from_secs(10));
+    }
 }
 
 fn text(error: anyhow::Error) -> String {
@@ -610,7 +627,12 @@ pub fn read_meeting(meetings: State<Meetings>, file: String) -> Result<Saved, St
 #[tauri::command(async)]
 pub fn delete_meeting(meetings: State<Meetings>, file: String) -> Result<(), String> {
     let path = meetings.path(&file).map_err(text)?;
-    fs::remove_file(path).map_err(|e| e.to_string())
+    fs::remove_file(path).map_err(|e| e.to_string())?;
+    let mut unnamed = meetings.unnamed.lock().unwrap();
+    if unnamed.as_ref() == Some(&file) {
+        *unnamed = None;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

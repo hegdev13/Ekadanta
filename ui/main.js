@@ -333,7 +333,10 @@ async function openReader(file) {
       setTimeout(() => ($("delete").textContent = "Delete"), 4000);
       return;
     }
-    await invoke("delete_meeting", { file }).then(closeReader, showError);
+    await invoke("delete_meeting", { file }).then(() => {
+      if (file === unnamed) showNaming(null);
+      closeReader();
+    }, showError);
     showPast();
   };
   $("overview").hidden = true;

@@ -543,9 +543,18 @@ impl Engine {
     }
 }
 
+/// Without these the engine holds on to the most memory it ever needed, and
+/// keeps the processor busy between steps. It only takes them from a file.
+const ENGINE_SETTINGS: &str = "EnableCpuMemArena=0\n\
+                               SessionConfig.session.intra_op.allow_spinning=0\n";
+
 fn load_english(dir: &Path) -> Result<OfflineRecognizer> {
     let path = |f: &str| Some(dir.join(f).to_string_lossy().into_owned());
+    let settings = dir.join("engine.config");
+    // The engine ends the app if this file is missing.
+    std::fs::write(&settings, ENGINE_SETTINGS).context("could not set up the speech model")?;
     let mut config = OfflineRecognizerConfig::default();
+    config.model_config.provider = Some(format!("cpu:{}", settings.display()));
     config.model_config.transducer.encoder = path(model::ENCODER);
     config.model_config.transducer.decoder = path(model::DECODER);
     config.model_config.transducer.joiner = path(model::JOINER);
