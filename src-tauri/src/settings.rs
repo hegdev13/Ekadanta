@@ -62,22 +62,11 @@ pub struct Store {
 
 impl Store {
     pub fn load(file: PathBuf) -> Self {
-        let settings = match fs::read_to_string(&file) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-            Err(_) => {
-                // Earlier versions kept these two in files of their own.
-                let old = |name| fs::read_to_string(file.with_file_name(name)).ok();
-                let mut settings = Settings::default();
-                if old("dictation-mode").as_deref() == Some("Toggle") {
-                    settings.mode = Mode::Toggle;
-                }
-                settings.microphone = old("microphone").filter(|id| !id.is_empty());
-                settings
-            }
-        };
+        let saved = fs::read_to_string(&file).ok();
+        let settings = saved.and_then(|s| serde_json::from_str(&s).ok());
         Self {
             file,
-            settings: Mutex::new(settings),
+            settings: Mutex::new(settings.unwrap_or_default()),
         }
     }
 
@@ -128,24 +117,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remembers_settings_and_takes_over_old_ones() {
+    fn remembers_settings() {
         let folder = std::env::temp_dir().join(format!("ekadanta-settings-{}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
         let load = || Store::load(folder.join("settings.json"));
         assert_eq!(load().get(), Settings::default());
 
-        fs::write(folder.join("dictation-mode"), "Toggle").unwrap();
-        fs::write(folder.join("microphone"), "coreaudio:a").unwrap();
-        assert_eq!(load().get().mode, Mode::Toggle);
-        assert_eq!(load().get().microphone.as_deref(), Some("coreaudio:a"));
-
         load()
-            .change(|s| (s.keep_last, s.mode) = (None, Mode::Hold))
+            .change(|s| (s.keep_last, s.mode) = (None, Mode::Toggle))
             .unwrap();
-        assert_eq!(
-            (load().get().keep_last, load().get().mode),
-            (None, Mode::Hold)
-        );
+        let saved = load().get();
+        assert_eq!((saved.keep_last, saved.mode), (None, Mode::Toggle));
 
         // A file from another version keeps what it can.
         fs::write(folder.join("settings.json"), r#"{"mode":"toggle","new":1}"#).unwrap();

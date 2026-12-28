@@ -16,24 +16,32 @@ const SPEECH_SHA256: &str = "f628312e9fdf8686374cb01a69425c41732529d540860311f16
 const SPEECH_BYTES: u64 = 108_035_095;
 const VAD_SHA256: &str = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6";
 
-const HINGLISH_URL: &str = "https://huggingface.co/altslate/whisper-small-hinglish/resolve/43dc207c15d541270444e22cc94d19b0fed5d74c/ggml-q5_0.bin";
-const HINGLISH_SHA256: &str = "51b03b728717ab8329cab858f5c2b01cd4f24917659eef1c7fec65471b5d86f3";
-const HINGLISH_BYTES: u64 = 175_209_680;
+/// Reads Hinglish best, but only keeps up on a graphics chip: Whisper Large
+/// Turbo, taught Hinglish by Oriserve and made smaller for whisper.cpp.
+#[cfg(target_os = "macos")]
+mod hinglish {
+    pub const FILE: &str = "hinglish-large.bin";
+    pub const URL: &str =
+        "https://github.com/hegdev13/Ekadanta/releases/download/models/hinglish-large-q5_0.bin";
+    pub const SHA256: &str = "43ced106fb200a6bf26a1a13dd05bb90c9eccaedf1217a1e8d9f5d14a9802479";
+    pub const BYTES: u64 = 574_041_195;
+}
+/// Whisper Small, taught Hinglish by altslate: more mistakes, a fifth of the work.
+#[cfg(windows)]
+mod hinglish {
+    pub const FILE: &str = "hinglish.bin";
+    pub const URL: &str = "https://huggingface.co/altslate/whisper-small-hinglish/resolve/43dc207c15d541270444e22cc94d19b0fed5d74c/ggml-q5_0.bin";
+    pub const SHA256: &str = "51b03b728717ab8329cab858f5c2b01cd4f24917659eef1c7fec65471b5d86f3";
+    pub const BYTES: u64 = 175_209_680;
+}
 
-pub const HINGLISH: &str = "hinglish.bin";
+pub const HINGLISH: &str = hinglish::FILE;
 pub const ENCODER: &str = "encoder.int8.onnx";
 pub const DECODER: &str = "decoder.int8.onnx";
 pub const JOINER: &str = "joiner.int8.onnx";
 pub const TOKENS: &str = "tokens.txt";
 pub const VAD: &str = "silero_vad.onnx";
 const SPEECH_FILES: [&str; 4] = [ENCODER, DECODER, JOINER, TOKENS];
-/// Left by the Moonshine model used before. Its tokens would pass for ours.
-const OLD_FILES: [&str; 4] = [
-    "encoder_model.ort",
-    "decoder_model_merged.ort",
-    TOKENS,
-    "LICENSE",
-];
 
 /// Hinglish needs the English files too, for the voice detector.
 pub fn is_installed(dir: &Path, language: Language) -> bool {
@@ -50,8 +58,8 @@ pub fn install(dir: &Path, language: Language, mut progress: impl FnMut(u8)) -> 
     }
     if !is_installed(dir, language) {
         let part = dir.join("hinglish.part");
-        download(HINGLISH_URL, &part, HINGLISH_SHA256, |bytes| {
-            progress((bytes * 100 / HINGLISH_BYTES).min(100) as u8)
+        download(hinglish::URL, &part, hinglish::SHA256, |bytes| {
+            progress((bytes * 100 / hinglish::BYTES).min(100) as u8)
         })?;
         fs::rename(&part, dir.join(HINGLISH))?;
     }
@@ -60,10 +68,6 @@ pub fn install(dir: &Path, language: Language, mut progress: impl FnMut(u8)) -> 
 
 fn install_english(dir: &Path, progress: &mut impl FnMut(u8)) -> Result<()> {
     fs::create_dir_all(dir)?;
-    for file in OLD_FILES {
-        let _ = fs::remove_file(dir.join(file));
-    }
-
     let vad = dir.join("vad.part");
     download(&format!("{RELEASE}/{VAD}"), &vad, VAD_SHA256, |_| {})?;
     fs::rename(&vad, dir.join(VAD))?;

@@ -228,7 +228,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     app.manage(Meetings::new(
         data_dir.join("meetings"),
-        data_dir.join("model"),
+        model_dir.clone(),
         transcriber.clone(),
     ));
     app.manage(Placement::load(data_dir.join("pill")));

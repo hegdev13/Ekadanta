@@ -23,7 +23,6 @@ tar = "0.4"
 tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-global-shortcut = "2"
-tauri-plugin-opener = "2"
 ureq = "3"
 whisper-rs = "0.16"
 
@@ -38,7 +37,10 @@ whisper-rs = { version = "0.16", features = ["metal"] }
 winreg = "0.56"
 
 [profile.release]
-lto = "thin"
+# Smaller. The speech engines are C++ and stay built for speed.
+opt-level = "s"
+codegen-units = 1
+lto = true
 strip = true
 
 # Without this, whisper.cpp's build script sets Windows options for one kind of

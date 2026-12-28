@@ -4,6 +4,7 @@
 use crate::audio::{Recording, Source};
 use serde::{Deserialize, Serialize};
 use std::{
+    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -73,7 +74,11 @@ pub fn allow(app: AppHandle, permission: Permission) -> Result<(), String> {
 }
 
 fn open_settings(permission: Permission) -> Result<(), String> {
-    tauri_plugin_opener::open_url(system::settings(permission), None::<&str>)
+    let opener = if cfg!(windows) { "explorer" } else { "open" };
+    Command::new(opener)
+        .arg(system::settings(permission))
+        .spawn()
+        .map(|_| ())
         .map_err(|e| e.to_string())
 }
 

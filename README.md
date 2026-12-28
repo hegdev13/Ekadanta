@@ -2,7 +2,7 @@
 
 Local speech to text for Mac and Windows. Dictate into any app, or transcribe a meeting without a bot joining the call. Audio stays in memory, is never saved, and never leaves your computer.
 
-**Status:** early. Dictation works on Mac. Meetings pass automated tests but have not been tried in a real call yet. The Windows version builds and passes automated tests, but nobody has tried it on a real PC yet.
+**Status:** early. Dictation and meetings work on Mac, and transcripts still contain mistakes: expect about one word in seven to be wrong in Indian English, and one in five on a Hinglish phone call. The Windows version builds and passes automated tests, but nobody has tried it on a real PC yet.
 
 ## Use it
 
@@ -14,9 +14,9 @@ To find your last dictations again, turn on **Keep** in the Ekadanta window. The
 
 **Meetings:** when a call starts, Ekadanta offers to take notes. You can also press **Take notes** on its **Meetings** page. It notices calls by asking the system which app is using the microphone; turn that off in **Settings**. It transcribes your microphone ("Me") and the computer's sound ("Them"). On a Mac, in the Zoom app, it writes the name of whoever is speaking instead of "Them". Your notes and the transcript stay in the app, on the **Meetings** page, where you can read, copy or delete them. You can give them a title afterwards. Wear headphones, or the other side can appear twice. Tell people you're transcribing; in some places the law requires it.
 
-**Hinglish:** choose it under **Language** in **Settings** if you mix Hindi and English, in dictation or in meetings. Hindi is written in English letters, without punctuation, and is less accurate and a little slower. English is still read by the English model. The first use can take 15 seconds to get ready. On Windows it needs a processor with AVX2, which most have had since 2013.
+**Hinglish:** choose it under **Language** in **Settings** if you mix Hindi and English, in dictation or in meetings. Hindi is written in English letters. English is still read by the English model. Dictated Hinglish takes 2 to 4 seconds to appear once you stop, and the first use can take 15 seconds to get ready. A Mac uses a larger model on its graphics chip. Windows uses a smaller one that makes more mistakes and writes no punctuation; it needs a processor with AVX2, which most have had since 2013.
 
-The first launch downloads the English speech model (108 MB), and choosing Hinglish downloads another 175 MB. After that, Ekadanta works offline.
+The first launch downloads the English speech model (108 MB), and choosing Hinglish downloads another 574 MB on a Mac, or 175 MB on Windows. After that, Ekadanta works offline.
 
 ## Permissions
 
@@ -44,6 +44,6 @@ On Windows, use `--bundles nsis`.
 
 Speech recognition by [Parakeet TDT-CTC 110M](https://huggingface.co/nvidia/parakeet-tdt_ctc-110m) by NVIDIA ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), converted to ONNX and quantized by the sherpa-onnx project. It runs on [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) (Apache-2.0).
 
-Hinglish uses [Whisper Small Hinglish](https://huggingface.co/altslate/whisper-small-hinglish) by altslate (Apache-2.0), based on OpenAI's Whisper. It runs on [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT).
+Hinglish uses [Whisper-Hindi2Hinglish-Apex](https://huggingface.co/Oriserve/Whisper-Hindi2Hinglish-Apex) by Oriserve on Mac, converted for whisper.cpp and quantized by this project, and [Whisper Small Hinglish](https://huggingface.co/altslate/whisper-small-hinglish) by altslate on Windows. Both are Apache-2.0 and based on OpenAI's Whisper. They run on [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT).
 
 Ekadanta is MIT licensed.

@@ -576,10 +576,9 @@ fn load_hinglish(dir: &Path) -> Result<WhisperState> {
         .context("could not load the Hinglish model")
 }
 
-/// Whisper writes no capitals or full stops here: its training text had none.
 fn read_hinglish(state: &mut WhisperState, samples: &[f32]) -> Result<String> {
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-    // This model was taught to write Hindi in English letters as if English.
+    // These models were taught to write Hindi in English letters as if English.
     params.set_language(Some("en"));
     params.set_n_threads(4);
     params.set_no_timestamps(true);
@@ -856,12 +855,12 @@ pub mod tests {
         let english = "Please send the signed contract to the finance team.";
         let hindi = "Mujhe lagta hai ki hum log kal office mein milenge, aur phir baat karenge.";
         for language in [Language::Hinglish, Language::English] {
-            // Only the English model writes full stops.
             let text = read(language, english);
             assert!(text.ends_with("finance team."), "{text:?}");
         }
         let text = read(Language::Hinglish, hindi);
-        assert!(!text.ends_with('.') && text.contains("office"), "{text:?}");
+        assert!(text.contains("office"), "{text:?}");
+        assert_ne!(text, read(Language::English, hindi));
         transcriber.close();
     }
 
