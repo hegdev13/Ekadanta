@@ -917,12 +917,12 @@ pub mod tests {
     #[test]
     fn favours_technical_words() {
         let transcriber = Transcriber::new(model_dir().into());
-        // Without the list this says "redison".
-        let text = "We store the sessions in Redis and the rest on disk.";
+        // Without the list this says "get rebase", on Mac and Windows.
+        let text = "I ran git rebase and now the commit is gone.";
         let text = transcriber
             .transcribe(speak("words", 16_000, text))
             .unwrap();
-        assert!(text.contains("in Redis and"), "{text:?}");
+        assert!(text.contains("git rebase"), "{text:?}");
         transcriber.close();
     }
 

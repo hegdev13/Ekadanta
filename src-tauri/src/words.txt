@@ -87,7 +87,6 @@ stack trace
 segfault
 CI pipeline
 clear the cache
-environment variable
 API key
 lint
 tokens

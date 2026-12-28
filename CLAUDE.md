@@ -38,7 +38,7 @@ To see diagnostics from the real app, start it with `open --stderr /tmp/ekadanta
 ## Easy to get wrong
 
 - On macOS, key presses are sent at session level. Sent any earlier, they count as the user's own, and live typing would stop at its first word.
-- One word in `words.txt` that Parakeet can't spell, such as one with a hyphen, silently turns the whole list off. `favours_technical_words` notices.
+- One word in `words.txt` that Parakeet can't spell, such as one with a hyphen, silently turns the whole list off. `favours_technical_words` notices. Only list what is heard wrong without it: with "environment variable" in the list, the word "variable" went missing.
 - Mac builds use the hardened runtime. Without `Entitlements.plist`, macOS silently feeds the app zeros instead of microphone audio and may never ask for permission.
 - Creating a window inside an event handler can deadlock on Windows, so `show_window` uses its own thread.
 - macOS also sends silence, not an error, when computer-audio recording is denied. Windows sends nothing at all while the computer is quiet.
