@@ -8,7 +8,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tauri::AppHandle;
+pub use system::ask_to_type;
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -48,15 +48,12 @@ pub fn access(permission: Permission) -> Access {
 
 /// Has the system ask the user, or opens its settings if it no longer will.
 #[tauri::command(async)]
-pub fn allow(app: AppHandle, permission: Permission) -> Result<(), String> {
+pub fn allow(permission: Permission) -> Result<(), String> {
     let source = match permission {
         Permission::Microphone => Source::Microphone,
         Permission::Computer => Source::Computer,
         Permission::Typing => {
-            // Puts Ekadanta on the list, so there is a switch to turn on.
-            let _ = app.run_on_main_thread(|| {
-                let _ = enigo::Enigo::new(&enigo::Settings::default());
-            });
+            ask_to_type();
             return open_settings(permission);
         }
     };
@@ -85,7 +82,7 @@ fn open_settings(permission: Permission) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 mod system {
     use super::{Access, Permission};
-    use objc2::{class, msg_send};
+    use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
     use objc2_foundation::{ns_string, NSString};
     use std::{
         ffi::{c_char, c_int, c_void, CStr},
@@ -97,6 +94,7 @@ mod system {
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
         fn AXIsProcessTrusted() -> u8;
+        fn AXIsProcessTrustedWithOptions(options: &AnyObject) -> u8;
     }
     extern "C" {
         fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
@@ -123,6 +121,22 @@ mod system {
                 _ => Access::Allowed,
             },
             Permission::Computer => computer_audio(),
+        }
+    }
+
+    /// Has macOS ask, unless it is allowed already. That also puts Ekadanta on
+    /// the list, so there is a switch to turn on.
+    pub fn ask_to_type() {
+        // SAFETY: class methods that take and return objects, and a function
+        // that takes a dictionary with this option.
+        unsafe {
+            let yes: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithBool: true];
+            let options: Retained<AnyObject> = msg_send![
+                class!(NSDictionary),
+                dictionaryWithObject: &*yes,
+                forKey: ns_string!("AXTrustedCheckOptionPrompt")
+            ];
+            AXIsProcessTrustedWithOptions(&options);
         }
     }
 
@@ -175,6 +189,9 @@ mod system {
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
 
     pub const MICROPHONE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
+
+    /// Windows lets every app type.
+    pub fn ask_to_type() {}
 
     /// Windows has one switch for the microphone and one below it for desktop apps.
     pub fn access(permission: Permission) -> Access {

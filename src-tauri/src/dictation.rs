@@ -10,11 +10,11 @@ use crate::{
     shortcut,
     tidy::tidy,
     transcribe::{Live, Transcriber},
+    typing::{self, Typed},
     App, Status,
 };
 use anyhow::{bail, Result};
 use arboard::Clipboard;
-use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 use std::{
     sync::{
         mpsc::{channel, RecvTimeoutError, Sender},
@@ -24,7 +24,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager, State as Managed};
-use tauri_plugin_global_shortcut::Modifiers;
 
 /// How often the pill updates.
 const TICK: Duration = Duration::from_millis(70);
@@ -90,6 +89,8 @@ struct Session {
     loudest: f32,
     /// Whether the press that started this has been let go.
     let_go: bool,
+    /// The words already in the active app, if they are typed while speaking.
+    typed: Option<Typed>,
 }
 
 impl Session {
@@ -107,14 +108,24 @@ impl Session {
             level: 0.0,
             loudest: 0.0,
             let_go: false,
+            typed: None,
         })
     }
 
-    /// The words so far, if they should be shown.
+    /// Types the words so far, or returns them for the pill to show if they
+    /// can't be typed yet. Nothing, if the user doesn't want to see them.
     fn text(&mut self) -> String {
-        match self.live_words {
-            true => self.live.text(),
-            false => String::new(),
+        if !self.live_words {
+            return String::new();
+        }
+        let text = self.live.text();
+        let steady = self.live.steady();
+        match &mut self.typed {
+            Some(typed) => match typed.follow(&tidy(steady)) {
+                true => String::new(),
+                false => text,
+            },
+            None => text,
         }
     }
 
@@ -214,8 +225,12 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Event> {
             };
             let Some(event) = event else { return };
             match event {
-                // Windows repeats "pressed" while the keys are held.
-                Event::Pressed if session.is_some() => {}
+                Event::Pressed if session.is_some() => {
+                    // Windows repeats "pressed" while the keys are held.
+                    if let Some(typed) = session.as_mut().and_then(|s| s.typed.as_mut()) {
+                        typed.pause();
+                    }
+                }
                 Event::Pressed => {
                     if !app.model_ready() {
                         app.show_window();
@@ -241,6 +256,12 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Event> {
                     if let Some(session) = &mut session {
                         let first = !std::mem::replace(&mut session.let_go, true);
                         if mode == Mode::Toggle && first {
+                            // While the shortcut is held, typing could set off
+                            // commands, so holding it to speak shows the words
+                            // on the pill instead.
+                            if session.live_words && typing::can_follow() {
+                                session.typed = Some(Typed::new());
+                            }
                             continue;
                         }
                     }
@@ -250,14 +271,19 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Event> {
                     shortcut::listen_for_escape(&app, false);
                     app.set_recording(false);
                     let _ = overlay::show(&app, State::Transcribing, &done.text());
+                    let mut typed = done.typed.take();
+                    if let Some(typed) = &mut typed {
+                        typed.resume();
+                    }
                     match done.finish() {
                         Ok(text) if text.is_empty() => {
+                            take_back(typed);
                             let _ = overlay::show(&app, State::NoSpeech, "");
                             notice = Some(Instant::now() + NOTICE);
                         }
                         Ok(text) => {
                             app.rest_pill();
-                            let typed = insert(&app, &text);
+                            let typed = insert(&app, typed, &text);
                             history::add(&app, &text);
                             if let Err(e) = typed {
                                 app.report_error(&e);
@@ -271,7 +297,11 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Event> {
                 }
                 Event::Dismissed => {
                     notice = None;
-                    if session.take().is_some() {
+                    if let Some(mut session) = session.take() {
+                        if let Some(typed) = &mut session.typed {
+                            typed.resume();
+                        }
+                        take_back(session.typed);
                         shortcut::listen_for_escape(&app, false);
                         app.set_recording(false);
                         app.rest_pill();
@@ -302,38 +332,27 @@ pub fn dismiss_pill(events: Managed<Events>) {
     events.send(Event::Dismissed);
 }
 
-/// Types into the active app. The clipboard is left alone, because macOS asks
-/// for permission before an app may read it. If typing isn't allowed yet, the
-/// text goes to the clipboard instead.
-fn insert(app: &AppHandle, text: &str) -> Result<()> {
+/// Types into the active app, or finishes what is there already. The clipboard
+/// is left alone, because macOS asks for permission before an app may read it.
+/// If typing isn't allowed yet, the text goes to the clipboard instead.
+fn insert(app: &AppHandle, typed: Option<Typed>, text: &str) -> Result<()> {
     // So the next dictation doesn't run into this one.
     let text = format!("{text} ");
     let held = shortcut::modifiers(app);
-    // macOS only allows keyboard layout lookups on the main thread.
-    let (tx, rx) = channel();
-    let typed = text.clone();
-    app.run_on_main_thread(move || {
-        let _ = tx.send(type_text(&typed, held));
-    })?;
-    if let Err(e) = rx.recv()? {
+    let result = match typed {
+        Some(typed) => typed.finish(&text, held),
+        None => typing::insert(&text, held),
+    };
+    if let Err(e) = result {
         Clipboard::new()?.set_text(text)?;
         return Err(e.context(TYPING_BLOCKED));
     }
     Ok(())
 }
 
-/// The shortcut's own keys may still be down, so those in `held` are let go.
-fn type_text(text: &str, held: Modifiers) -> Result<()> {
-    let mut enigo = Enigo::new(&Settings::default())?;
-    for (modifier, key) in [
-        (Modifiers::SHIFT, Key::Shift),
-        (Modifiers::CONTROL, Key::Control),
-        (Modifiers::ALT, Key::Alt),
-        (Modifiers::SUPER, Key::Meta),
-    ] {
-        if held.contains(modifier) {
-            enigo.key(key, Direction::Release)?;
-        }
+/// Removes what was typed while speaking, if the cursor is still there.
+fn take_back(typed: Option<Typed>) {
+    if let Some(Err(e)) = typed.map(Typed::remove) {
+        eprintln!("typing: {e:#}");
     }
-    Ok(enigo.text(text)?)
 }

@@ -8,6 +8,8 @@ use sherpa_onnx::{
     VadModelConfig, VoiceActivityDetector,
 };
 use std::{
+    collections::HashMap,
+    ffi::{c_int, c_void},
     ops::Range,
     path::{Path, PathBuf},
     sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError},
@@ -15,6 +17,7 @@ use std::{
 };
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+    WhisperSysContext, WhisperSysState, WhisperTokenData, WhisperTokenId,
 };
 
 pub const SAMPLE_RATE: i32 = 16_000;
@@ -36,6 +39,19 @@ const MEETING_DRAFT: usize = 8 * SAMPLE_RATE as usize;
 /// How sure the English model is of its words, on average, when it hears
 /// English: about -0.13. On Hinglish it is about -0.5, even if half is English.
 const SURE: f32 = -0.25;
+/// The least one letter group counts for in that. A technical word it was led to
+/// is a few very unsure ones, while Hinglish is unsure all the way.
+const UNSURE: f32 = -1.0;
+
+/// Technical words that would otherwise come out as more common ones, such as
+/// "run" for "RAM". Letters and spaces only: the English model can't spell the
+/// rest, and one such word makes it ignore the whole list.
+const WORDS: &str = include_str!("words.txt");
+/// How strongly the English model favours them. With much more it hears them in
+/// ordinary speech, and drops the ends of sentences.
+const ENGLISH_FAVOUR: f32 = 2.0;
+/// The same for Hinglish: to begin one of the words, and to go on with it.
+const HINGLISH_FAVOUR: (f32, f32) = (2.5, 4.0);
 
 /// Samples the voice detector looks at in one go.
 const WINDOW: usize = 512;
@@ -162,6 +178,8 @@ pub struct Live {
     /// Sound after the settled part, and the latest reading of it.
     pending: Vec<f32>,
     latest: String,
+    /// What the last two readings agree on, so it is unlikely to change.
+    steady: String,
     /// A reading in progress: its reply, how much it covers, when it began.
     reading: Option<(Receiver<Reply>, usize, Instant)>,
     read: usize,
@@ -177,6 +195,7 @@ impl Live {
             settled: String::new(),
             pending: Vec::new(),
             latest: String::new(),
+            steady: String::new(),
             reading: None,
             read: 0,
             next: Instant::now(),
@@ -213,6 +232,15 @@ impl Live {
             let reply = self.transcriber.send(self.pending.clone(), false);
             self.reading = Some((reply, self.read, Instant::now()));
         }
+        self.words()
+    }
+
+    /// The part of `text` that is unlikely to change.
+    pub fn steady(&self) -> &str {
+        &self.steady
+    }
+
+    fn words(&self) -> String {
         format!("{} {}", self.settled, self.latest)
             .trim()
             .to_string()
@@ -220,6 +248,7 @@ impl Live {
 
     /// Takes in a reading of the first `length` pending samples.
     fn accept(&mut self, mut pieces: Vec<Piece>, length: usize) {
+        let before = self.words();
         let mut done = 0;
         if length > MAX_CLIP {
             let quiet_since = pieces.last().map_or(0, |p| p.range.end);
@@ -237,6 +266,10 @@ impl Live {
         self.pending.drain(..done);
         self.read -= done;
         self.latest = join("", &pieces);
+        let now = self.words();
+        let same = before.split(' ').zip(now.split(' '));
+        let same = same.take_while(|(a, b)| a == b).map(|(a, _)| a);
+        self.steady = same.collect::<Vec<_>>().join(" ");
     }
 
     /// Blocks until everything is transcribed.
@@ -477,7 +510,7 @@ impl Splitter {
 struct Engine {
     english: OfflineRecognizer,
     /// For speech the English model is unsure of, if the user chose Hinglish.
-    hinglish: Option<WhisperState>,
+    hinglish: Option<Hinglish>,
     vad: VoiceActivityDetector,
 }
 
@@ -487,7 +520,7 @@ impl Engine {
             english: load_english(dir)?,
             hinglish: match language {
                 Language::English => None,
-                Language::Hinglish => Some(load_hinglish(dir)?),
+                Language::Hinglish => Some(Hinglish::load(dir)?),
             },
             vad: voice_detector(dir, MAX_CLIP_SECONDS)?,
         })
@@ -536,10 +569,10 @@ impl Engine {
         let result = stream
             .get_result()
             .ok_or_else(|| anyhow!("the speech model returned nothing"))?;
-        let sure = &result.ys_log_probs;
-        let is_english = sure.iter().sum::<f32>() > SURE * sure.len() as f32;
+        let sure = result.ys_log_probs.iter().map(|p| p.max(UNSURE));
+        let is_english = sure.sum::<f32>() > SURE * result.ys_log_probs.len() as f32;
         match &mut self.hinglish {
-            Some(state) if !is_english => read_hinglish(state, samples),
+            Some(hinglish) if !is_english => hinglish.read(samples),
             _ => Ok(result.text.trim().to_string()),
         }
     }
@@ -563,20 +596,98 @@ fn load_english(dir: &Path) -> Result<OfflineRecognizer> {
     config.model_config.model_type = Some("nemo_transducer".into());
     config.model_config.tokens = path(model::TOKENS);
     config.model_config.num_threads = 4;
+    // It only favours words while it weighs several readings of the sound.
+    config.decoding_method = Some("modified_beam_search".into());
+    config.max_active_paths = 4;
+    config.hotwords_score = ENGLISH_FAVOUR;
+    config.hotwords_file = path("words.txt");
+    config.model_config.modeling_unit = Some("bpe".into());
+    config.model_config.bpe_vocab = path("words.vocab");
+    // How to spell them: the model's own letter groups, most common first.
+    let groups = std::fs::read_to_string(dir.join(model::TOKENS))?;
+    let groups = groups.lines().filter_map(|line| line.split_once(' '));
+    let groups: String = groups.map(|(g, i)| format!("{g}\t-{i}\n")).collect();
+    std::fs::write(dir.join("words.vocab"), groups)?;
+    std::fs::write(dir.join("words.txt"), WORDS)?;
     OfflineRecognizer::create(&config).context("could not load the speech model")
 }
 
-fn load_hinglish(dir: &Path) -> Result<WhisperState> {
-    // Sends whisper.cpp's messages nowhere; it prints dozens.
-    whisper_rs::install_logging_hooks();
-    let mut params = WhisperContextParameters::default();
-    params.flash_attn(true);
-    WhisperContext::new_with_params(dir.join(model::HINGLISH), params)
-        .and_then(|context| context.create_state())
-        .context("could not load the Hinglish model")
+struct Hinglish {
+    state: WhisperState,
+    /// `WORDS`, as this model spells them.
+    words: Vec<Vec<WhisperTokenId>>,
 }
 
-fn read_hinglish(state: &mut WhisperState, samples: &[f32]) -> Result<String> {
+impl Hinglish {
+    fn load(dir: &Path) -> Result<Self> {
+        // Sends whisper.cpp's messages nowhere; it prints dozens.
+        whisper_rs::install_logging_hooks();
+        let mut params = WhisperContextParameters::default();
+        params.flash_attn(true);
+        let context = WhisperContext::new_with_params(dir.join(model::HINGLISH), params)
+            .context("could not load the Hinglish model")?;
+        let words = WORDS
+            .lines()
+            .map(|w| context.tokenize(&format!(" {w}"), 32));
+        Ok(Self {
+            words: words.collect::<Result<_, _>>()?,
+            state: context.create_state()?,
+        })
+    }
+
+    fn read(&mut self, samples: &[f32]) -> Result<String> {
+        let mut params = hinglish_params(samples.len());
+        let words: *const Vec<Vec<WhisperTokenId>> = &self.words;
+        // SAFETY: `favour` expects these words, which outlive the reading.
+        unsafe {
+            params.set_filter_logits_callback(Some(favour));
+            params.set_filter_logits_callback_user_data(words.cast_mut().cast());
+        }
+        self.state.full(params, samples)?;
+        let parts = self.state.as_iter().map(|part| part.to_string());
+        Ok(parts.collect::<String>().trim().to_string())
+    }
+}
+
+/// Called before each choice of what to write next, to make the technical words
+/// a little more likely. Listing them in a prompt makes the model repeat itself.
+///
+/// # Safety
+/// `said` holds `count` tokens, `scores` has one for every token there is, and
+/// `words` points to the words given to `Hinglish::read`.
+unsafe extern "C" fn favour(
+    _: *mut WhisperSysContext,
+    _: *mut WhisperSysState,
+    said: *const WhisperTokenData,
+    count: c_int,
+    scores: *mut f32,
+    words: *mut c_void,
+) {
+    let words = &*words.cast::<Vec<Vec<WhisperTokenId>>>();
+    let said: Vec<_> = match count {
+        0 => Vec::new(), // `said` may be null
+        _ => std::slice::from_raw_parts(said, count as usize)
+            .iter()
+            .map(|token| token.id)
+            .collect(),
+    };
+    // Words can share a beginning, which must count only once.
+    let mut favoured = HashMap::new();
+    for word in words {
+        for (i, next) in word.iter().enumerate() {
+            if i == 0 {
+                favoured.entry(*next).or_insert(HINGLISH_FAVOUR.0);
+            } else if said.ends_with(&word[..i]) {
+                favoured.insert(*next, HINGLISH_FAVOUR.1);
+            }
+        }
+    }
+    for (token, by) in favoured {
+        *scores.add(token as usize) += by;
+    }
+}
+
+fn hinglish_params(length: usize) -> FullParams<'static, 'static> {
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     // These models were taught to write Hindi in English letters as if English.
     params.set_language(Some("en"));
@@ -587,12 +698,10 @@ fn read_hinglish(state: &mut WhisperState, samples: &[f32]) -> Result<String> {
     params.set_print_special(false);
     // Whisper listens to 30 seconds however short the clip. Half of that takes
     // half the time, but it writes nonsense if the clip does not fit well.
-    if samples.len() <= MAX_CLIP {
+    if length <= MAX_CLIP {
         params.set_audio_ctx(768);
     }
-    state.full(params, samples)?;
-    let text: String = state.as_iter().map(|part| part.to_string()).collect();
-    Ok(text.trim().to_string())
+    params
 }
 
 /// Joins neighbouring stretches of speech up to the longest clip allowed: the
@@ -803,6 +912,18 @@ pub mod tests {
             assert_eq!(text.matches(word).count(), 1, "{word:?} in {text:?}");
         }
         transcriber.close(); // or the tests may exit, and crash, before the model is gone
+    }
+
+    #[test]
+    fn favours_technical_words() {
+        let transcriber = Transcriber::new(model_dir().into());
+        // Without the list this says "redison".
+        let text = "We store the sessions in Redis and the rest on disk.";
+        let text = transcriber
+            .transcribe(speak("words", 16_000, text))
+            .unwrap();
+        assert!(text.contains("in Redis and"), "{text:?}");
+        transcriber.close();
     }
 
     #[test]

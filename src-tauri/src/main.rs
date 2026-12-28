@@ -13,6 +13,7 @@ mod settings;
 mod shortcut;
 mod tidy;
 mod transcribe;
+mod typing;
 
 use calls::Offers;
 use dictation::Events;
