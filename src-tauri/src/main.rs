@@ -173,12 +173,7 @@ fn install_model(app: AppHandle) {
         });
         app.set_status(match result {
             Ok(()) => {
-                let transcriber = app.state::<Transcriber>();
-                transcriber.set_language(language);
-                if missing {
-                    // The very first load can take many seconds.
-                    transcriber.preload();
-                }
+                app.state::<Transcriber>().set_language(language);
                 Status::Ready
             }
             Err(e) => Status::Failed(e.to_string()),

@@ -1,33 +1,26 @@
 //! Speech to text. One worker thread owns the model, loads it on first use and
 //! drops it after a few idle minutes to give the memory back.
 
-use crate::{model, settings::Language};
+use crate::{model, settings::Language, tidy::bare};
 use anyhow::{anyhow, Context, Result};
-use sherpa_onnx::{
-    LinearResampler, OfflineRecognizer, OfflineRecognizerConfig, SileroVadModelConfig,
-    VadModelConfig, VoiceActivityDetector,
-};
+use sherpa_onnx::{LinearResampler, SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
 use std::{
-    collections::HashMap,
-    ffi::{c_int, c_void},
+    collections::VecDeque,
     ops::Range,
     path::{Path, PathBuf},
-    sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError},
-    time::{Duration, Instant},
+    sync::{
+        mpsc::{channel, Receiver, RecvTimeoutError, Sender},
+        Arc, Mutex,
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
 };
-use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
-    WhisperSysContext, WhisperSysState, WhisperTokenData, WhisperTokenId,
-};
+use tinyasr::{lid, Event, Models, Options, Session, Transcription, Word, DEFAULT_BEAM};
 
 pub const SAMPLE_RATE: i32 = 16_000;
 const UNLOAD_AFTER: Duration = Duration::from_secs(5 * 60);
-/// Clips longer than this are split at pauses; the model is built for short clips.
+/// Longer speech without a pause is cut in a meeting.
 const MAX_CLIP_SECONDS: usize = 15;
-const MAX_CLIP: usize = MAX_CLIP_SECONDS * SAMPLE_RATE as usize;
-/// Shortest and longest wait between two readings of a dictation in progress.
-const MIN_REST: Duration = Duration::from_millis(250);
-const MAX_REST: Duration = Duration::from_millis(600);
 /// Audio kept on each side of detected speech; the detector reacts slightly late.
 const PADDING: usize = SAMPLE_RATE as usize / 5;
 /// In a meeting, speech with pauses up to this long is read as one clip, up to
@@ -36,25 +29,33 @@ const MEETING_PAUSE: usize = 2 * SAMPLE_RATE as usize;
 const MEETING_CLIP: usize = 25 * SAMPLE_RATE as usize;
 /// How much more speech is worth reading a clip again before it is complete.
 const MEETING_DRAFT: usize = 8 * SAMPLE_RATE as usize;
-/// How sure the English model is of its words, on average, when it hears
-/// English: about -0.13. On Hinglish it is about -0.5, even if half is English.
-const SURE: f32 = -0.25;
-/// The least one letter group counts for in that. A technical word it was led to
-/// is a few very unsure ones, while Hinglish is unsure all the way.
-const UNSURE: f32 = -1.0;
+/// Silence added on each side of a clip. Without it, a clip that begins in the
+/// middle of a word can come back empty.
+const QUIET: usize = 3 * SAMPLE_RATE as usize / 10;
+/// Speech counts as English unless Hindi is this many times as likely. Indian
+/// English can sound like either, while Hindi rarely sounds like English.
+const LEAN: f32 = 3.0;
+/// Speech shorter than this says too little about its language, so it counts as
+/// the same as what came before.
+const TELLING: usize = SAMPLE_RATE as usize;
+/// How far back a dictation can change to the other language.
+const LOOK_BACK: usize = 10 * SAMPLE_RATE as usize;
+
+/// How many readings of a dictation in progress must agree on a word before it
+/// is typed, and before it corrects one typed already. There are about three a
+/// second. With fewer the text flickers; with more it falls behind.
+const TYPE_AFTER: usize = 2;
+const CORRECT_AFTER: usize = 4;
 
 /// Technical words that would otherwise come out as more common ones, such as
-/// "run" for "RAM". Letters and spaces only: the English model can't spell the
-/// rest, and one such word makes it ignore the whole list.
+/// "run" for "RAM". The model takes 64 at most.
 const WORDS: &str = include_str!("words.txt");
-/// How strongly the English model favours them. With much more it hears them in
-/// ordinary speech, and drops the ends of sentences.
-const ENGLISH_FAVOUR: f32 = 2.0;
-/// The same for Hinglish: to begin one of the words, and to go on with it.
-const HINGLISH_FAVOUR: (f32, f32) = (2.5, 4.0);
+/// How strongly the model favours them.
+const FAVOUR: f32 = 2.0;
 
 /// Samples the voice detector looks at in one go.
 const WINDOW: usize = 512;
+const THREADS: usize = 4;
 
 pub struct Audio {
     pub samples: Vec<f32>,
@@ -90,25 +91,12 @@ impl Converter {
     }
 }
 
-/// Text for one stretch of the 16 kHz audio that was sent.
-struct Piece {
-    range: Range<usize>,
-    text: String,
-}
-
-type Reply = Result<Vec<Piece>>;
-
 enum Job {
     Language(Language),
-    Preload,
     /// Let go of the model for good, then reply.
     Close(Sender<()>),
-    Transcribe {
-        samples: Vec<f32>,
-        /// Read it in one go, however long. Otherwise long audio is split.
-        whole: bool,
-        reply: Sender<Reply>,
-    },
+    Engine(Sender<Result<Arc<Engine>>>),
+    Transcribe(Vec<f32>, Sender<Result<String>>),
 }
 
 #[derive(Clone)]
@@ -126,15 +114,10 @@ impl Transcriber {
         let _ = self.0.send(Job::Language(language));
     }
 
-    /// Starts loading the model so it is ready by the time the user stops talking.
-    pub fn preload(&self) {
-        let _ = self.0.send(Job::Preload);
-    }
-
     /// Reads one clip of speech, and blocks until the text is ready.
     pub fn transcribe(&self, audio: Audio) -> Result<String> {
         let samples = Converter::default().convert(audio)?;
-        Ok(join("", &self.send(samples, true).recv()??))
+        self.ask(|reply| Job::Transcribe(samples, reply)).recv()?
     }
 
     /// Waits for the model to finish and go away. Quitting in the middle of its
@@ -146,142 +129,257 @@ impl Transcriber {
         }
     }
 
-    fn send(&self, samples: Vec<f32>, whole: bool) -> Receiver<Reply> {
+    fn ask<T>(&self, job: impl FnOnce(Sender<T>) -> Job) -> Receiver<T> {
         let (reply, rx) = channel();
         // If the worker is gone, `rx` reports it.
-        let _ = self.0.send(Job::Transcribe {
-            samples,
-            whole,
-            reply,
-        });
+        let _ = self.0.send(job(reply));
         rx
     }
 }
 
-fn join(before: &str, pieces: &[Piece]) -> String {
-    let texts = pieces.iter().map(|p| p.text.as_str());
-    let all: Vec<&str> = [before]
-        .into_iter()
-        .chain(texts)
-        .filter(|t| !t.is_empty())
-        .collect();
-    all.join(" ")
+/// A dictation in progress. It has a thread of its own, which reads the sound
+/// as it arrives.
+pub struct Live {
+    converter: Converter,
+    sound: Sender<Vec<f32>>,
+    so_far: Arc<Mutex<SoFar>>,
+    reader: JoinHandle<Result<String>>,
 }
 
-/// A dictation in progress. The latest words are read again and again as more
-/// arrive, so they can still change; once there is too much to reread, the
-/// part before the last pause is settled and its sound dropped.
-pub struct Live {
-    transcriber: Transcriber,
-    converter: Converter,
-    settled: String,
-    /// Sound after the settled part, and the latest reading of it.
-    pending: Vec<f32>,
-    latest: String,
-    /// What the last two readings agree on, so it is unlikely to change.
+#[derive(Default)]
+struct SoFar {
+    text: String,
     steady: String,
-    /// A reading in progress: its reply, how much it covers, when it began.
-    reading: Option<(Receiver<Reply>, usize, Instant)>,
-    read: usize,
-    next: Instant,
 }
 
 impl Live {
-    pub fn new(transcriber: Transcriber) -> Self {
-        transcriber.preload();
+    pub fn new(transcriber: &Transcriber) -> Self {
+        let engine = transcriber.ask(Job::Engine);
+        let (sound, arriving) = channel::<Vec<f32>>();
+        let so_far = Arc::new(Mutex::new(SoFar::default()));
+        let shared = so_far.clone();
+        let reader = thread::spawn(move || {
+            let engine = engine.recv()??;
+            let mut reader = Reader::new(&engine)?;
+            while let Ok(mut samples) = arriving.recv() {
+                samples.extend(arriving.try_iter().flatten());
+                reader.push(&samples)?;
+                *shared.lock().unwrap() = SoFar {
+                    text: reader.words().0.join(" "),
+                    steady: reader.steady.words.join(" "),
+                };
+            }
+            reader.finish()
+        });
         Self {
-            transcriber,
             converter: Converter::default(),
-            settled: String::new(),
-            pending: Vec::new(),
-            latest: String::new(),
-            steady: String::new(),
-            reading: None,
-            read: 0,
-            next: Instant::now(),
+            sound,
+            so_far,
+            reader,
         }
     }
 
     pub fn push(&mut self, audio: Audio) -> Result<()> {
-        self.pending.extend(self.converter.convert(audio)?);
+        // If the reader is gone, `finish` says why.
+        let _ = self.sound.send(self.converter.convert(audio)?);
         Ok(())
     }
 
     /// The words so far. Never waits for the model.
-    pub fn text(&mut self) -> String {
-        if let Some((reply, length, began)) = &self.reading {
-            let (length, took) = (*length, began.elapsed());
-            match reply.try_recv() {
-                Err(TryRecvError::Empty) => {}
-                reply => {
-                    if let Ok(Ok(pieces)) = reply {
-                        self.accept(pieces, length);
-                    }
-                    self.reading = None;
-                    // Rest longer than the work took, to go easy on the battery.
-                    // The first reading can include loading the model.
-                    self.next = Instant::now() + (took * 3).clamp(MIN_REST, MAX_REST);
-                }
-            }
-        }
-        if self.reading.is_none()
-            && Instant::now() >= self.next
-            && self.pending.len() > self.read + SAMPLE_RATE as usize / 4
-        {
-            self.read = self.pending.len();
-            let reply = self.transcriber.send(self.pending.clone(), false);
-            self.reading = Some((reply, self.read, Instant::now()));
-        }
-        self.words()
+    pub fn text(&self) -> String {
+        self.so_far.lock().unwrap().text.clone()
     }
 
     /// The part of `text` that is unlikely to change.
-    pub fn steady(&self) -> &str {
-        &self.steady
-    }
-
-    fn words(&self) -> String {
-        format!("{} {}", self.settled, self.latest)
-            .trim()
-            .to_string()
-    }
-
-    /// Takes in a reading of the first `length` pending samples.
-    fn accept(&mut self, mut pieces: Vec<Piece>, length: usize) {
-        let before = self.words();
-        let mut done = 0;
-        if length > MAX_CLIP {
-            let quiet_since = pieces.last().map_or(0, |p| p.range.end);
-            if length - quiet_since > 2 * SAMPLE_RATE as usize {
-                // Nobody has spoken for a while, so nothing here will change.
-                self.settled = join(&self.settled, &pieces);
-                pieces.clear();
-                done = length - SAMPLE_RATE as usize;
-            } else if let Some(last) = pieces.pop() {
-                self.settled = join(&self.settled, &pieces);
-                done = last.range.start;
-                pieces = vec![last];
-            }
-        }
-        self.pending.drain(..done);
-        self.read -= done;
-        self.latest = join("", &pieces);
-        let now = self.words();
-        let same = before.split(' ').zip(now.split(' '));
-        let same = same.take_while(|(a, b)| a == b).map(|(a, _)| a);
-        self.steady = same.collect::<Vec<_>>().join(" ");
+    pub fn steady(&self) -> String {
+        self.so_far.lock().unwrap().steady.clone()
     }
 
     /// Blocks until everything is transcribed.
     pub fn finish(self) -> Result<String> {
-        let pieces = self.transcriber.send(self.pending, false).recv()??;
-        Ok(join(&self.settled, &pieces))
+        drop(self.sound);
+        let text = self.reader.join();
+        text.map_err(|_| anyhow!("the speech model stopped working"))?
     }
+}
+
+/// Reads a dictation, changing between the two models as the language changes.
+struct Reader<'e> {
+    engine: &'e Engine,
+    /// The words said before the last change of language.
+    settled: Vec<String>,
+    session: Session<'e>,
+    is_english: bool,
+    /// How much of the sound this session has heard, its final words and the
+    /// ones that can still change.
+    heard: usize,
+    done: Vec<Word>,
+    open: Vec<Word>,
+    steady: Steady,
+    /// Sound since the last pause, and how much came since its language was
+    /// last checked.
+    recent: Vec<f32>,
+    unchecked: usize,
+}
+
+impl<'e> Reader<'e> {
+    fn new(engine: &'e Engine) -> Result<Self> {
+        let mut reader = Self {
+            engine,
+            settled: Vec::new(),
+            session: engine.session(true)?,
+            is_english: true,
+            heard: 0,
+            done: Vec::new(),
+            open: Vec::new(),
+            steady: Steady::default(),
+            recent: Vec::new(),
+            unchecked: 0,
+        };
+        reader.hear(&[0.0; QUIET]);
+        Ok(reader)
+    }
+
+    fn push(&mut self, samples: &[f32]) -> Result<()> {
+        self.hear(samples);
+        if let Some(hinglish) = &self.engine.hinglish {
+            self.recent.extend(samples);
+            self.unchecked += samples.len();
+            if self.unchecked >= TELLING {
+                self.check_language(hinglish)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<String> {
+        if let Some(hinglish) = &self.engine.hinglish {
+            self.check_language(hinglish)?;
+        }
+        let events = self.session.finish();
+        self.take(events);
+        let mut text = self.words().0.join(" ");
+        if text.ends_with(char::is_alphanumeric) {
+            text.push('.');
+        }
+        Ok(text)
+    }
+
+    fn hear(&mut self, samples: &[f32]) {
+        self.heard += samples.len();
+        let events = self.session.push(samples);
+        self.take(events);
+    }
+
+    fn take(&mut self, events: Vec<Event>) {
+        for event in events {
+            match event {
+                Event::Commit(words) => {
+                    self.done.extend(words);
+                    self.open.clear();
+                }
+                Event::Partial { open, tail } => {
+                    self.open = [open, tail].concat();
+                    let (words, last) = self.words();
+                    self.steady.update(words, last);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Every word so far, and how many of them are final.
+    fn words(&self) -> (Vec<String>, usize) {
+        let mut words = self.settled.clone();
+        words.extend(texts(&self.done));
+        let last = words.len();
+        words.extend(texts(&self.open));
+        (words, last)
+    }
+
+    /// Reads the speech since the last pause again if it turns out to be in
+    /// the other language: the Hindi model leaves out most English.
+    fn check_language(&mut self, hinglish: &Hinglish) -> Result<()> {
+        self.unchecked = 0;
+        let speech = hinglish.speech(&self.recent);
+        for range in speech.iter().filter(|range| range.len() >= TELLING) {
+            let is_english = hinglish.is_english(&self.recent[range.clone()]);
+            if is_english == self.is_english {
+                continue;
+            }
+            let again = self.recent[range.start..].to_vec();
+            let start = (self.heard - again.len()) as f32 / SAMPLE_RATE as f32;
+            self.done.append(&mut self.open);
+            self.done
+                .retain(|word| (word.start + word.end) / 2.0 < start);
+            self.settled.extend(texts(&self.done));
+            self.done.clear();
+            self.session = self.engine.session(is_english)?;
+            (self.is_english, self.heard) = (is_english, 0);
+            self.hear(&[0.0; QUIET]);
+            self.hear(&again);
+        }
+        let length = self.recent.len();
+        let keep = match speech.last() {
+            Some(last) if length - last.end < TELLING => (length - last.start).min(LOOK_BACK),
+            _ => length.min(TELLING / 2),
+        };
+        self.recent.drain(..length - keep);
+        Ok(())
+    }
+}
+
+/// The words that are worth typing while the user still speaks. A word that is
+/// missing from the next reading stays, because it usually comes back.
+#[derive(Default)]
+struct Steady {
+    words: Vec<String>,
+    /// The latest first.
+    readings: VecDeque<Vec<String>>,
+}
+
+impl Steady {
+    /// Takes in a new reading, whose first `last` words are final.
+    fn update(&mut self, now: Vec<String>, last: usize) {
+        self.readings.push_front(now);
+        self.readings.truncate(CORRECT_AFTER);
+        let now = &self.readings[0];
+        // Commas and capitals come and go, so they don't count.
+        let same = |a: &[String]| {
+            let pairs = a.iter().zip(now);
+            pairs.take_while(|(a, b)| bare(a) == bare(b)).count()
+        };
+        let agreed = |count| {
+            let all = self.readings.iter().take(count).map(|r| same(r));
+            match self.readings.len() < count {
+                true => last,
+                false => all.min().unwrap_or(0).max(last),
+            }
+        };
+        let kept = same(&self.words);
+        if kept < self.words.len().min(now.len()) {
+            if agreed(CORRECT_AFTER) <= kept {
+                return;
+            }
+            self.words.truncate(kept);
+        }
+        let sure = agreed(TYPE_AFTER).max(self.words.len()).min(now.len());
+        let replaced = sure.min(self.words.len());
+        let sure = now[..sure].to_vec();
+        self.words.splice(..replaced, sure);
+    }
+}
+
+/// The words alone. The model marks a sentence that sounds unfinished with
+/// dots, which nobody wants in their text.
+fn texts(words: &[Word]) -> impl Iterator<Item = String> + '_ {
+    let texts = words.iter().map(|word| word.text.trim_end_matches("..."));
+    texts.filter(|text| !text.is_empty()).map(String::from)
 }
 
 fn worker(model_dir: PathBuf, jobs: Receiver<Job>) {
     let mut language = Language::English;
-    let mut engine: Option<Engine> = None;
+    let mut engine: Option<Arc<Engine>> = None;
     loop {
         let job = match jobs.recv_timeout(UNLOAD_AFTER) {
             Ok(job) => job,
@@ -293,49 +391,41 @@ fn worker(model_dir: PathBuf, jobs: Receiver<Job>) {
         };
         match job {
             Job::Close(reply) => {
-                drop(engine);
                 let _ = reply.send(());
                 return;
             }
             Job::Language(new) => {
-                // English alone needs far less memory.
+                // English alone needs less memory.
                 if new != language {
                     (language, engine) = (new, None);
                 }
-                continue;
             }
-            _ => {}
-        }
-        let loaded = match engine.take() {
-            Some(e) => Ok(e),
-            None => Engine::load(&model_dir, language),
-        };
-        match (job, loaded) {
-            (Job::Close(_) | Job::Language(_), _) => unreachable!("handled above"),
-            (Job::Preload, loaded) => engine = loaded.ok(),
-            (
-                Job::Transcribe {
-                    samples,
-                    whole,
-                    reply,
-                },
-                Ok(mut e),
-            ) => {
-                let _ = reply.send(match whole {
-                    true => e.read(&samples, 0..samples.len()).map(|piece| vec![piece]),
-                    false => e.transcribe(&samples),
-                });
-                engine = Some(e);
+            Job::Engine(reply) => {
+                let _ = reply.send(ready(&mut engine, &model_dir, language));
             }
-            (Job::Transcribe { reply, .. }, Err(e)) => {
-                let _ = reply.send(Err(e));
+            Job::Transcribe(samples, reply) => {
+                let engine = ready(&mut engine, &model_dir, language);
+                let _ = reply.send(engine.and_then(|engine| engine.read(&samples)));
             }
         }
     }
 }
 
+/// The models in use, loaded if they aren't yet.
+fn ready(
+    engine: &mut Option<Arc<Engine>>,
+    model_dir: &Path,
+    language: Language,
+) -> Result<Arc<Engine>> {
+    if let Some(engine) = engine {
+        return Ok(engine.clone());
+    }
+    let new = Arc::new(Engine::load(model_dir, language)?);
+    Ok(engine.insert(new).clone())
+}
+
 fn voice_detector(model_dir: &Path, max_seconds: usize) -> Result<VoiceActivityDetector> {
-    let model = model_dir.join(model::VAD).to_string_lossy().into_owned();
+    let model = model_dir.join(model::VOICE).to_string_lossy().into_owned();
     let config = VadModelConfig {
         silero_vad: SileroVadModelConfig {
             model: Some(model),
@@ -508,213 +598,128 @@ impl Splitter {
 }
 
 struct Engine {
-    english: OfflineRecognizer,
-    /// For speech the English model is unsure of, if the user chose Hinglish.
+    english: Models,
+    /// For Hindi, if the user chose Hinglish.
     hinglish: Option<Hinglish>,
-    vad: VoiceActivityDetector,
+}
+
+struct Hinglish {
+    hindi: Models,
+    language: lid::Model,
 }
 
 impl Engine {
     fn load(dir: &Path, language: Language) -> Result<Self> {
         Ok(Self {
-            english: load_english(dir)?,
+            english: load(dir, model::ENGLISH)?,
             hinglish: match language {
                 Language::English => None,
                 Language::Hinglish => Some(Hinglish::load(dir)?),
             },
-            vad: voice_detector(dir, MAX_CLIP_SECONDS)?,
         })
     }
 
-    /// Returns nothing if nobody spoke.
-    fn transcribe(&mut self, samples: &[f32]) -> Reply {
-        let speech = self.find_speech(samples);
-        // Short clips go in whole, so nothing at the edges can be lost.
-        if !speech.is_empty() && samples.len() <= MAX_CLIP {
-            return Ok(vec![self.read(samples, 0..samples.len())?]);
+    /// The model for a language, and its name there.
+    fn model(&self, is_english: bool) -> (&Models, &'static str) {
+        match &self.hinglish {
+            Some(hinglish) if !is_english => (&hinglish.hindi, "hi"),
+            _ => (&self.english, "en"),
         }
-        let read = |range| self.read(samples, range);
-        group(speech).into_iter().map(read).collect()
     }
 
-    fn read(&mut self, samples: &[f32], range: Range<usize>) -> Result<Piece> {
-        let text = self.recognize(&samples[range.clone()])?;
-        Ok(Piece { range, text })
+    fn session(&self, is_english: bool) -> Result<Session<'_>> {
+        let (models, language) = self.model(is_english);
+        let session = Session::new(models, language, Options::default());
+        let mut session = session.map_err(|e| anyhow!(e))?;
+        session.set_context_phrases(&words(), FAVOUR);
+        Ok(session)
     }
 
-    fn find_speech(&self, samples: &[f32]) -> Vec<Range<usize>> {
-        let mut speech = Vec::new();
-        let mut drain = || {
-            while let Some(segment) = self.vad.front() {
-                let start = segment.start() as usize;
-                let end = start + segment.samples().len();
-                speech.push(start.saturating_sub(PADDING)..(end + PADDING).min(samples.len()));
-                self.vad.pop();
-            }
+    /// Reads a finished clip. Returns nothing if nobody spoke.
+    fn read(&self, samples: &[f32]) -> Result<String> {
+        let Some(hinglish) = &self.hinglish else {
+            return self.read_in(true, samples);
         };
-        self.vad.reset();
-        for window in samples.chunks(WINDOW) {
-            self.vad.accept_waveform(window);
-            drain();
+        // The Hindi model leaves out most of what is said in English, so each
+        // stretch between pauses goes to the model for its own language.
+        let mut parts: Vec<(bool, Range<usize>)> = Vec::new();
+        for speech in hinglish.speech(samples) {
+            let is_english = match parts.last() {
+                Some((same, _)) if speech.len() < TELLING => *same,
+                _ => hinglish.is_english(&samples[speech.clone()]),
+            };
+            match parts.last_mut() {
+                Some((same, range)) if *same == is_english => range.end = speech.end,
+                _ => parts.push((is_english, speech)),
+            }
         }
-        self.vad.flush();
-        drain();
-        speech
+        let mut texts = Vec::new();
+        for (is_english, range) in parts {
+            let mut text = self.read_in(is_english, &samples[range.clone()])?;
+            if text.is_empty() && !is_english {
+                text = self.read_in(true, &samples[range])?;
+            }
+            texts.push(text);
+        }
+        Ok(texts.join(" ").trim().to_string())
     }
 
-    fn recognize(&mut self, samples: &[f32]) -> Result<String> {
-        let stream = self.english.create_stream();
-        stream.accept_waveform(SAMPLE_RATE, samples);
-        self.english.decode(&stream);
-        let result = stream
-            .get_result()
-            .ok_or_else(|| anyhow!("the speech model returned nothing"))?;
-        let sure = result.ys_log_probs.iter().map(|p| p.max(UNSURE));
-        let is_english = sure.sum::<f32>() > SURE * result.ys_log_probs.len() as f32;
-        match &mut self.hinglish {
-            Some(hinglish) if !is_english => hinglish.read(samples),
-            _ => Ok(result.text.trim().to_string()),
+    fn read_in(&self, is_english: bool, samples: &[f32]) -> Result<String> {
+        let (models, language) = self.model(is_english);
+        let reading = Transcription::new(models, language, DEFAULT_BEAM);
+        let mut reading = reading.map_err(|e| anyhow!(e))?;
+        reading.set_context_phrases(&words(), FAVOUR);
+        for part in [&[0.0; QUIET], samples, &[0.0; QUIET]] {
+            reading.push(part);
         }
+        reading.finish();
+        let words: Vec<Word> = reading.flatten().collect();
+        Ok(texts(&words).collect::<Vec<_>>().join(" "))
     }
 }
 
-/// Without these the engine holds on to the most memory it ever needed, and
-/// keeps the processor busy between steps. It only takes them from a file.
-const ENGINE_SETTINGS: &str = "EnableCpuMemArena=0\n\
-                               SessionConfig.session.intra_op.allow_spinning=0\n";
-
-fn load_english(dir: &Path) -> Result<OfflineRecognizer> {
-    let path = |f: &str| Some(dir.join(f).to_string_lossy().into_owned());
-    let settings = dir.join("engine.config");
-    // The engine ends the app if this file is missing.
-    std::fs::write(&settings, ENGINE_SETTINGS).context("could not set up the speech model")?;
-    let mut config = OfflineRecognizerConfig::default();
-    config.model_config.provider = Some(format!("cpu:{}", settings.display()));
-    config.model_config.transducer.encoder = path(model::ENCODER);
-    config.model_config.transducer.decoder = path(model::DECODER);
-    config.model_config.transducer.joiner = path(model::JOINER);
-    config.model_config.model_type = Some("nemo_transducer".into());
-    config.model_config.tokens = path(model::TOKENS);
-    config.model_config.num_threads = 4;
-    // It only favours words while it weighs several readings of the sound.
-    config.decoding_method = Some("modified_beam_search".into());
-    config.max_active_paths = 4;
-    config.hotwords_score = ENGLISH_FAVOUR;
-    config.hotwords_file = path("words.txt");
-    config.model_config.modeling_unit = Some("bpe".into());
-    config.model_config.bpe_vocab = path("words.vocab");
-    // How to spell them: the model's own letter groups, most common first.
-    let groups = std::fs::read_to_string(dir.join(model::TOKENS))?;
-    let groups = groups.lines().filter_map(|line| line.split_once(' '));
-    let groups: String = groups.map(|(g, i)| format!("{g}\t-{i}\n")).collect();
-    std::fs::write(dir.join("words.vocab"), groups)?;
-    std::fs::write(dir.join("words.txt"), WORDS)?;
-    OfflineRecognizer::create(&config).context("could not load the speech model")
-}
-
-struct Hinglish {
-    state: WhisperState,
-    /// `WORDS`, as this model spells them.
-    words: Vec<Vec<WhisperTokenId>>,
+fn words() -> Vec<&'static str> {
+    WORDS.lines().collect()
 }
 
 impl Hinglish {
     fn load(dir: &Path) -> Result<Self> {
-        // Sends whisper.cpp's messages nowhere; it prints dozens.
-        whisper_rs::install_logging_hooks();
-        let mut params = WhisperContextParameters::default();
-        params.flash_attn(true);
-        let context = WhisperContext::new_with_params(dir.join(model::HINGLISH), params)
-            .context("could not load the Hinglish model")?;
-        let words = WORDS
-            .lines()
-            .map(|w| context.tokenize(&format!(" {w}"), 32));
+        let mut language = lid::Model::from_file(dir.join(model::LANGUAGE))
+            .map_err(|e| anyhow!("could not load the language detector: {e}"))?;
+        language.set_threads(THREADS);
+        language
+            .set_vad(&std::fs::read(dir.join(model::VOICE))?)
+            .map_err(|e| anyhow!("could not load the voice detector: {e}"))?;
         Ok(Self {
-            words: words.collect::<Result<_, _>>()?,
-            state: context.create_state()?,
+            hindi: load(dir, model::HINDI)?,
+            language,
         })
     }
 
-    fn read(&mut self, samples: &[f32]) -> Result<String> {
-        let mut params = hinglish_params(samples.len());
-        let words: *const Vec<Vec<WhisperTokenId>> = &self.words;
-        // SAFETY: `favour` expects these words, which outlive the reading.
-        unsafe {
-            params.set_filter_logits_callback(Some(favour));
-            params.set_filter_logits_callback_user_data(words.cast_mut().cast());
-        }
-        self.state.full(params, samples)?;
-        let parts = self.state.as_iter().map(|part| part.to_string());
-        Ok(parts.collect::<String>().trim().to_string())
+    /// Where somebody speaks. Pauses under 0.4 seconds don't count.
+    fn speech(&self, samples: &[f32]) -> Vec<Range<usize>> {
+        let ranges = self.language.speech_ranges(samples).unwrap_or_default();
+        ranges.into_iter().map(|(from, to)| from..to).collect()
+    }
+
+    fn is_english(&self, samples: &[f32]) -> bool {
+        let odds = self.language.predict_parallel(samples, lid::Mode::Fast);
+        let of = |wanted: &[&str]| -> f32 {
+            let all = self.language.languages().iter().zip(&odds);
+            all.filter(|(code, _)| wanted.contains(&code.as_str()))
+                .map(|(_, odds)| odds)
+                .sum()
+        };
+        // Spoken Hindi and Urdu are the same language, and Marathi is close.
+        of(&["en"]) * LEAN > of(&["hi", "ur", "mr"])
     }
 }
 
-/// Called before each choice of what to write next, to make the technical words
-/// a little more likely. Listing them in a prompt makes the model repeat itself.
-///
-/// # Safety
-/// `said` holds `count` tokens, `scores` has one for every token there is, and
-/// `words` points to the words given to `Hinglish::read`.
-unsafe extern "C" fn favour(
-    _: *mut WhisperSysContext,
-    _: *mut WhisperSysState,
-    said: *const WhisperTokenData,
-    count: c_int,
-    scores: *mut f32,
-    words: *mut c_void,
-) {
-    let words = &*words.cast::<Vec<Vec<WhisperTokenId>>>();
-    let said: Vec<_> = match count {
-        0 => Vec::new(), // `said` may be null
-        _ => std::slice::from_raw_parts(said, count as usize)
-            .iter()
-            .map(|token| token.id)
-            .collect(),
-    };
-    // Words can share a beginning, which must count only once.
-    let mut favoured = HashMap::new();
-    for word in words {
-        for (i, next) in word.iter().enumerate() {
-            if i == 0 {
-                favoured.entry(*next).or_insert(HINGLISH_FAVOUR.0);
-            } else if said.ends_with(&word[..i]) {
-                favoured.insert(*next, HINGLISH_FAVOUR.1);
-            }
-        }
-    }
-    for (token, by) in favoured {
-        *scores.add(token as usize) += by;
-    }
-}
-
-fn hinglish_params(length: usize) -> FullParams<'static, 'static> {
-    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-    // These models were taught to write Hindi in English letters as if English.
-    params.set_language(Some("en"));
-    params.set_n_threads(4);
-    params.set_no_timestamps(true);
-    params.set_print_progress(false);
-    params.set_print_realtime(false);
-    params.set_print_special(false);
-    // Whisper listens to 30 seconds however short the clip. Half of that takes
-    // half the time, but it writes nonsense if the clip does not fit well.
-    if length <= MAX_CLIP {
-        params.set_audio_ctx(768);
-    }
-    params
-}
-
-/// Joins neighbouring stretches of speech up to the longest clip allowed: the
-/// model does better with whole sentences than with fragments.
-fn group(ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
-    let mut groups: Vec<Range<usize>> = Vec::new();
-    for range in ranges {
-        match groups.last_mut() {
-            Some(last) if range.end - last.start <= MAX_CLIP => last.end = range.end,
-            _ => groups.push(range),
-        }
-    }
-    groups
+fn load(dir: &Path, file: &str) -> Result<Models> {
+    let mut models = Models::load_file(dir.join(file), dir.join(model::VOICE))
+        .map_err(|e| anyhow!("could not load the speech model: {e}"))?;
+    models.set_threads(THREADS);
+    Ok(models)
 }
 
 #[cfg(test)]
@@ -738,6 +743,11 @@ pub mod tests {
 
     /// Speaks `text` with the system voice and returns the audio.
     pub fn speak(name: &str, rate: u32, text: &str) -> Audio {
+        speak_with("Samantha", name, rate, text)
+    }
+
+    /// Windows uses whichever voice it has.
+    fn speak_with(_voice: &str, name: &str, rate: u32, text: &str) -> Audio {
         // Some voices come out damaged when several are generated at once.
         static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
         let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -747,7 +757,7 @@ pub mod tests {
         let status = Command::new("say")
             .args([
                 "-v",
-                "Samantha",
+                _voice,
                 "-o",
                 file,
                 &format!("--data-format=LEI16@{rate}"),
@@ -796,11 +806,22 @@ pub mod tests {
     }
 
     #[test]
-    fn groups_speech_into_clips_that_fit() {
-        let s = SAMPLE_RATE as usize;
-        let ranges = vec![0..4 * s, 5 * s..9 * s, 10 * s..16 * s, 17 * s..32 * s];
-        assert_eq!(group(ranges), [0..9 * s, 10 * s..16 * s, 17 * s..32 * s]);
-        assert!(group(Vec::new()).is_empty());
+    fn types_only_steady_words() {
+        let mut steady = Steady::default();
+        let mut typed = |reading: &str, last| {
+            let words = reading.split_whitespace().map(String::from).collect();
+            steady.update(words, last);
+            steady.words.join(" ")
+        };
+        assert_eq!(typed("We need", 0), "", "one reading is not enough");
+        assert_eq!(typed("We need a ramp", 0), "We need");
+        assert_eq!(typed("We need, a ramp on", 0), "We need, a ramp");
+        assert_eq!(typed("We", 0), "We need, a ramp", "they usually come back");
+        for _ in 0..3 {
+            assert_eq!(typed("We need a RAM stick", 0), "We need, a ramp");
+        }
+        assert_eq!(typed("We need a RAM stick", 0), "We need a RAM stick");
+        assert_eq!(typed("We need the RAM", 4), "We need the RAM", "final");
     }
 
     #[test]
@@ -855,13 +876,10 @@ pub mod tests {
         transcriber.close();
     }
 
-    /// Speaks for longer than one clip, in real time, as a microphone would.
+    /// Speaks in real time, as a microphone would.
     #[test]
-    fn shows_words_while_speaking_and_settles_old_ones() {
+    fn shows_words_while_speaking() {
         let transcriber = Transcriber::new(model_dir().into());
-        transcriber
-            .transcribe(speak("warm", 16_000, "Hello."))
-            .unwrap(); // load the model
         let sentences = "I think we should move the launch to next Thursday. The design review \
                          is not finished yet. Please ask the finance team about the budget. \
                          After that, send everyone a short summary of what we decided today. \
@@ -869,37 +887,29 @@ pub mod tests {
                          and they also asked for a new price list. \
                          Finally, book the large room on the second floor for Tuesday morning.";
         let audio = speak("live", 48_000, sentences);
-        let seconds = audio.samples.len() as f32 / 48_000.0;
-        assert!(seconds > MAX_CLIP_SECONDS as f32, "{seconds}");
-        let mut live = Live::new(transcriber.clone());
+        let mut live = Live::new(&transcriber);
         let mut first = None;
         let began = Instant::now();
-        for chunk in audio.samples.chunks(48_000 / 14) {
+        for (i, chunk) in audio.samples.chunks(48_000 / 10).enumerate() {
             let samples = chunk.to_vec();
             live.push(Audio {
                 samples,
                 sample_rate: 48_000,
             })
             .unwrap();
-            std::thread::sleep(Duration::from_millis(70));
-            if !live.text().is_empty() && first.is_none() {
+            std::thread::sleep(
+                Duration::from_millis(100 * i as u64).saturating_sub(began.elapsed()),
+            );
+            if !live.steady().is_empty() && first.is_none() {
                 first = Some(began.elapsed());
             }
         }
-        println!(
-            "{seconds:.1}s, first words after {first:?}; settled: {:?}",
-            live.settled
-        );
-        assert!(first.is_some(), "words appear before the speech ends");
-        while live.settled.is_empty() && began.elapsed() < Duration::from_secs(90) {
-            live.text();
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(live.settled.contains("Thursday"));
-        assert!(live.pending.len() <= MAX_CLIP + 2 * SAMPLE_RATE as usize);
+        let (text, steady) = (live.text(), live.steady());
+        println!("first words after {first:?}; by the end {steady:?} of {text:?}");
+        assert!(steady.contains("customers"), "{steady:?}");
         let stopped = Instant::now();
         let text = live.finish().unwrap();
-        println!("{seconds:.1}s finished in {:?}: {text}", stopped.elapsed());
+        println!("finished in {:?}: {text}", stopped.elapsed());
         for word in [
             "launch",
             "Thursday",
@@ -908,10 +918,12 @@ pub mod tests {
             "summary",
             "customers",
             "week",
+            "Tuesday",
         ] {
             assert_eq!(text.matches(word).count(), 1, "{word:?} in {text:?}");
         }
-        transcriber.close(); // or the tests may exit, and crash, before the model is gone
+        assert!(text.ends_with("morning."), "{text:?}");
+        transcriber.close();
     }
 
     #[test]
@@ -922,14 +934,15 @@ pub mod tests {
         let text = transcriber
             .transcribe(speak("words", 16_000, text))
             .unwrap();
-        assert!(text.contains("git rebase"), "{text:?}");
+        assert!(text.to_lowercase().contains("git rebase"), "{text:?}");
         transcriber.close();
     }
 
     #[test]
     fn closing_waits_for_the_model() {
         let transcriber = Transcriber::new(model_dir().into());
-        let reply = transcriber.send(speak("close", 16_000, "Nearly done.").samples, false);
+        let samples = speak("close", 16_000, "Nearly done.").samples;
+        let reply = transcriber.ask(|reply| Job::Transcribe(samples, reply));
         transcriber.close();
         assert!(reply.try_recv().unwrap().is_ok(), "the work was finished");
         assert!(transcriber
@@ -938,64 +951,55 @@ pub mod tests {
         transcriber.close(); // must not hang
     }
 
+    /// Reads English and Hindi one after the other, finished and as they come.
     #[test]
-    fn forgets_long_silences() {
+    #[cfg(target_os = "macos")] // Windows has no Hindi voice.
+    fn changes_model_with_the_language() {
         let transcriber = Transcriber::new(model_dir().into());
-        let mut live = Live::new(transcriber.clone());
-        live.push(speak("before", 16_000, "The meeting is on Monday."))
-            .unwrap();
-        live.pending
-            .extend(vec![0.0; MAX_CLIP + SAMPLE_RATE as usize]);
-        let began = Instant::now();
-        while live.settled.is_empty() && began.elapsed() < Duration::from_secs(60) {
-            live.text();
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(live.pending.len(), SAMPLE_RATE as usize);
-        live.push(speak("after", 16_000, "The report is due on Friday."))
-            .unwrap();
-        let text = live.finish().unwrap();
-        assert!(
-            text.contains("Monday") && text.contains("Friday"),
-            "{text:?}"
-        );
-        transcriber.close();
-    }
-
-    #[test]
-    fn reads_each_language_with_its_own_model() {
-        let transcriber = Transcriber::new(model_dir().into());
-        let read = |language, text| {
-            transcriber.set_language(language);
-            let speech = speak("languages", 16_000, text);
-            let start = Instant::now();
-            let text = transcriber.transcribe(speech).unwrap();
-            println!("{language:?} in {:?}: {text}", start.elapsed());
-            text
-        };
+        transcriber.set_language(Language::Hinglish);
         let english = "Please send the signed contract to the finance team.";
-        let hindi = "Mujhe lagta hai ki hum log kal office mein milenge, aur phir baat karenge.";
-        for language in [Language::Hinglish, Language::English] {
-            let text = read(language, english);
-            assert!(text.ends_with("finance team."), "{text:?}");
+        let hindi = "मुझे लगता है कि हम लोग कल बाज़ार में मिलेंगे।";
+        let pause = vec![0.0; SAMPLE_RATE as usize];
+        let samples = [
+            speak("english", 16_000, english).samples,
+            pause.clone(),
+            speak_with("Lekha", "hindi", 16_000, hindi).samples,
+            pause,
+            speak("english", 16_000, english).samples,
+        ]
+        .concat();
+        let mut live = Live::new(&transcriber);
+        for chunk in samples.chunks(SAMPLE_RATE as usize / 2) {
+            live.push(Audio {
+                samples: chunk.to_vec(),
+                sample_rate: SAMPLE_RATE,
+            })
+            .unwrap();
         }
-        let text = read(Language::Hinglish, hindi);
-        assert!(text.contains("office"), "{text:?}");
-        assert_ne!(text, read(Language::English, hindi));
+        let live = live.finish().unwrap();
+        let whole = transcriber.transcribe(Audio {
+            samples,
+            sample_rate: SAMPLE_RATE,
+        });
+        for text in [live, whole.unwrap()] {
+            println!("{text}");
+            assert_eq!(text.matches("finance team").count(), 2, "{text:?}");
+            assert!(text.contains("लोग कल"), "{text:?}");
+        }
         transcriber.close();
     }
 
     #[test]
     fn transcribes_generated_speech() {
         let start = Instant::now();
-        let mut engine = Engine::load(model_dir(), Language::English).unwrap();
+        let engine = Engine::load(model_dir(), Language::English).unwrap();
         println!("load: {:?}", start.elapsed());
 
-        let mut run = |audio: Audio| {
+        let run = |audio: Audio| {
             let seconds = audio.samples.len() as f32 / audio.sample_rate as f32;
             let start = Instant::now();
             let samples = Converter::default().convert(audio).unwrap();
-            let text = join("", &engine.transcribe(&samples).unwrap());
+            let text = engine.read(&samples).unwrap();
             println!("{seconds:.1}s of audio in {:?}: {text}", start.elapsed());
             text.to_lowercase()
         };

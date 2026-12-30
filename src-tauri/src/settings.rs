@@ -19,7 +19,7 @@ pub enum Mode {
 #[serde(rename_all = "lowercase")]
 pub enum Language {
     English,
-    /// Mixed Hindi and English, written in English letters. Has its own model.
+    /// Mixed Hindi and English, each written in its own script.
     Hinglish,
 }
 

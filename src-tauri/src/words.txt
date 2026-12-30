@@ -7,38 +7,27 @@ API
 CLI
 SDK
 JSON
-XML
 YAML
-CSV
-HTML
 CSS
 SQL
-URL
-SSH
-VPN
 CDN
 DNS
 UI
 LLM
-MCP
-JWT
 AWS
 CUDA
 OAuth
-npm
 Git
 git commit
 git push
 git pull
 git rebase
-GitHub
 GitLab
 pull request
 merge conflict
 repo
 rebase
 refactor
-Docker
 Kubernetes
 Terraform
 Kafka
@@ -47,12 +36,8 @@ MySQL
 SQLite
 MongoDB
 GraphQL
-React
-TypeScript
 JavaScript
-Python
 PyTorch
-Node server
 VS Code
 Linux
 Vercel
@@ -62,35 +47,16 @@ ChatGPT
 OpenAI
 async
 regex
-mutex
 null check
 hash map
 webhook
-endpoint
 localhost
 middleware
-frontend
 backend
 microservice
-dataset
-embeddings
-tokenizer
-inference
 quantized
-schema
-payload
-latency
-kernel
-compiler
-debugger
-stack trace
 segfault
 CI pipeline
-clear the cache
-API key
-lint
-tokens
 cron job
-shell script
-full stack
-open source
+Postgres
+nginx

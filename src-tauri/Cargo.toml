@@ -11,19 +11,19 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 anyhow = "1"
 arboard = { version = "3", default-features = false }
-bzip2 = "0.6"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 cpal = "0.18"
+flate2 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 sherpa-onnx = "2.0.4"
-tar = "0.4"
 tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-global-shortcut = "2"
+# The copy on crates.io is older and has another licence.
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84" }
 ureq = "3"
-whisper-rs = "0.16"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -31,20 +31,20 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "objc2", "AudioHardware"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSRange", "NSString"] }
-whisper-rs = { version = "0.16", features = ["metal"] }
 
 [target.'cfg(windows)'.dependencies]
 enigo = "0.6"
 winreg = "0.56"
 
 [profile.release]
-# Smaller. The speech engines are C++ and stay built for speed.
+# Smaller.
 opt-level = "s"
 codegen-units = 1
 lto = true
 strip = true
 
-# Without this, whisper.cpp's build script sets Windows options for one kind of
-# build and then makes another, which doesn't link.
-[profile.dev.build-override]
-debug-assertions = false
+# Speech has to be read faster than it is spoken, in tests too.
+[profile.release.package.tinyasr]
+opt-level = 3
+[profile.dev.package.tinyasr]
+opt-level = 3

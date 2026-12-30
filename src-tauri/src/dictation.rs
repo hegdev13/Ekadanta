@@ -100,7 +100,7 @@ impl Session {
         Ok(Self {
             source,
             recording,
-            live: Live::new(transcriber.clone()),
+            live: Live::new(transcriber),
             live_words,
             began: Instant::now(),
             checked: Instant::now(),
@@ -121,7 +121,7 @@ impl Session {
         let text = self.live.text();
         let steady = self.live.steady();
         match &mut self.typed {
-            Some(typed) => match typed.follow(&tidy(steady)) {
+            Some(typed) => match typed.follow(&tidy(&steady)) {
                 true => String::new(),
                 false => text,
             },
