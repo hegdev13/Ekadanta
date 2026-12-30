@@ -55,7 +55,7 @@ const FAVOUR: f32 = 2.0;
 
 /// Samples the voice detector looks at in one go.
 const WINDOW: usize = 512;
-const THREADS: usize = 4;
+const THREADS: usize = 2;
 
 pub struct Audio {
     pub samples: Vec<f32>,
