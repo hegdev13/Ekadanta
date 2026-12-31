@@ -1,7 +1,7 @@
 //! Downloads the speech models and checks they are intact: English on first
-//! launch, Hindi when Hinglish is chosen.
+//! launch, Hindi when Hinglish is chosen, Parakeet when that is chosen.
 
-use crate::settings::Language;
+use crate::settings::{Language, SpeechModel};
 use anyhow::{ensure, Context, Result};
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
@@ -30,6 +30,17 @@ pub const HINDI: &str = "hindi.tzf";
 /// Tells which language is spoken.
 pub const LANGUAGE: &str = "language.bin";
 
+/// Parakeet: another English model, more accurate on Indian English but
+/// slower to show words while speaking.
+const PARAKEET: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8.tar.bz2";
+const PARAKEET_SHA256: &str = "f628312e9fdf8686374cb01a69425c41732529d540860311f16f37cbc32cfe9b";
+const PARAKEET_BYTES: usize = 108_035_095;
+pub const ENCODER: &str = "encoder.int8.onnx";
+pub const DECODER: &str = "decoder.int8.onnx";
+pub const JOINER: &str = "joiner.int8.onnx";
+pub const TOKENS: &str = "tokens.txt";
+const PARAKEET_FILES: [&str; 4] = [ENCODER, DECODER, JOINER, TOKENS];
+
 const DOWNLOADS: [Download; 4] = [
     Download {
         name: VOICE,
@@ -57,23 +68,42 @@ const DOWNLOADS: [Download; 4] = [
     },
 ];
 
-fn needed(language: Language) -> &'static [Download] {
-    match language {
-        Language::English => &DOWNLOADS[..2],
-        Language::Hinglish => &DOWNLOADS,
+fn needed(language: Language, model: SpeechModel) -> Vec<&'static Download> {
+    let [voice, english, hindi, language_detector] = &DOWNLOADS;
+    let mut needed = vec![voice];
+    if model == SpeechModel::Tinyasr {
+        needed.push(english);
     }
+    if language == Language::Hinglish {
+        needed.extend([hindi, language_detector]);
+    }
+    needed
 }
 
-pub fn is_installed(dir: &Path, language: Language) -> bool {
-    needed(language).iter().all(|d| dir.join(d.name).is_file())
+fn has_parakeet(dir: &Path) -> bool {
+    PARAKEET_FILES.iter().all(|f| dir.join(f).is_file())
+}
+
+pub fn is_installed(dir: &Path, language: Language, model: SpeechModel) -> bool {
+    let files = needed(language, model)
+        .into_iter()
+        .all(|d| dir.join(d.name).is_file());
+    files && (model != SpeechModel::Parakeet || has_parakeet(dir))
 }
 
 /// Downloads whatever is missing. `progress` receives 0..=100.
-pub fn install(dir: &Path, language: Language, mut progress: impl FnMut(u8)) -> Result<()> {
+pub fn install(
+    dir: &Path,
+    language: Language,
+    model: SpeechModel,
+    mut progress: impl FnMut(u8),
+) -> Result<()> {
     fs::create_dir_all(dir)?;
-    let missing = needed(language).iter();
+    let missing = needed(language, model).into_iter();
     let missing: Vec<_> = missing.filter(|d| !dir.join(d.name).is_file()).collect();
-    let total: usize = missing.iter().map(|d| d.bytes).sum();
+    let parakeet = model == SpeechModel::Parakeet && !has_parakeet(dir);
+    let total: usize =
+        missing.iter().map(|d| d.bytes).sum::<usize>() + if parakeet { PARAKEET_BYTES } else { 0 };
     let mut done = 0;
     for download in missing {
         let packed = fetch(download, |bytes| {
@@ -87,15 +117,45 @@ pub fn install(dir: &Path, language: Language, mut progress: impl FnMut(u8)) -> 
         file.flush()?;
         fs::rename(&part, dir.join(download.name))?;
     }
+    if parakeet {
+        let packed = get(PARAKEET, PARAKEET_SHA256, PARAKEET_BYTES, |bytes| {
+            progress(((done + bytes) * 100 / total).min(100) as u8)
+        })?;
+        unpack(&packed, dir)?;
+        ensure!(has_parakeet(dir), "the speech model download is incomplete");
+    }
     Ok(())
 }
 
-fn fetch(download: &Download, mut progress: impl FnMut(usize)) -> Result<Vec<u8>> {
-    let mut response = ureq::get(format!("{SOURCE}/{}", download.file))
+/// Takes the model's files out of the archive, whatever folder they are in.
+fn unpack(packed: &[u8], dir: &Path) -> Result<()> {
+    let mut archive = tar::Archive::new(bzip2::read::BzDecoder::new(packed));
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if PARAKEET_FILES.contains(&name) {
+            let part = dir.join("model.part");
+            std::io::copy(&mut entry, &mut fs::File::create(&part)?)?;
+            fs::rename(&part, dir.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+fn fetch(download: &Download, progress: impl FnMut(usize)) -> Result<Vec<u8>> {
+    let url = format!("{SOURCE}/{}", download.file);
+    get(&url, download.sha256, download.bytes, progress)
+}
+
+fn get(url: &str, sha256: &str, bytes: usize, mut progress: impl FnMut(usize)) -> Result<Vec<u8>> {
+    let mut response = ureq::get(url)
         .call()
         .context("could not download the speech model")?;
     let mut reader = response.body_mut().as_reader();
-    let mut packed = Vec::with_capacity(download.bytes);
+    let mut packed = Vec::with_capacity(bytes);
     let mut buf = vec![0; 64 * 1024];
     loop {
         let n = reader
@@ -109,9 +169,6 @@ fn fetch(download: &Download, mut progress: impl FnMut(usize)) -> Result<Vec<u8>
     }
     let actual = Sha256::digest(&packed);
     let actual: String = actual.iter().map(|b| format!("{b:02x}")).collect();
-    ensure!(
-        actual == download.sha256,
-        "the downloaded speech model is damaged"
-    );
+    ensure!(actual == sha256, "the downloaded speech model is damaged");
     Ok(packed)
 }

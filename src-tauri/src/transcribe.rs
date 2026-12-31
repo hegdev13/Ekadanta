@@ -1,9 +1,16 @@
 //! Speech to text. One worker thread owns the model, loads it on first use and
 //! drops it after a few idle minutes to give the memory back.
 
-use crate::{model, settings::Language, tidy::bare};
+use crate::{
+    model,
+    settings::{Language, Settings, SpeechModel},
+    tidy::bare,
+};
 use anyhow::{anyhow, Context, Result};
-use sherpa_onnx::{LinearResampler, SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
+use sherpa_onnx::{
+    LinearResampler, OfflineRecognizer, OfflineRecognizerConfig, SileroVadModelConfig,
+    VadModelConfig, VoiceActivityDetector,
+};
 use std::{
     collections::VecDeque,
     ops::Range,
@@ -52,11 +59,22 @@ const CORRECT_AFTER: usize = 4;
 const WORDS: &str = include_str!("words.txt");
 /// How strongly the model favours them.
 const FAVOUR: f32 = 2.0;
+/// TinyASR ignores the rest, without a warning.
+const MOST_WORDS: usize = 64;
+/// Parakeet's own strength for them, which it weighs differently.
+const PARAKEET_FAVOUR: f32 = 2.0;
+/// Parakeet reads the speech since the last pause again after this much more.
+const REREAD: usize = 3 * SAMPLE_RATE as usize / 10;
+/// After a pause this long, its words are final.
+const PAUSE: f32 = 0.8;
+/// At most this much is read again; earlier words become final.
+const LONGEST: usize = 12 * SAMPLE_RATE as usize;
 
 /// Samples the voice detector looks at in one go.
 const WINDOW: usize = 512;
 const THREADS: usize = 2;
 
+#[derive(Clone)]
 pub struct Audio {
     pub samples: Vec<f32>,
     pub sample_rate: i32,
@@ -106,8 +124,33 @@ impl Converter {
     }
 }
 
+/// What to read with: the language, the model for English, and the words to
+/// favour.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Setup {
+    pub language: Language,
+    pub model: SpeechModel,
+    pub words: Vec<String>,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self::from(&Settings::default())
+    }
+}
+
+impl From<&Settings> for Setup {
+    fn from(settings: &Settings) -> Self {
+        Self {
+            language: settings.language,
+            model: settings.model,
+            words: settings.words.clone(),
+        }
+    }
+}
+
 enum Job {
-    Language(Language),
+    Setup(Setup),
     /// Let go of the model for good, then reply.
     Close(Sender<()>),
     Engine(Sender<Result<Arc<Engine>>>),
@@ -124,9 +167,9 @@ impl Transcriber {
         Self(tx)
     }
 
-    /// Takes effect with the next job. The language must be installed.
-    pub fn set_language(&self, language: Language) {
-        let _ = self.0.send(Job::Language(language));
+    /// Takes effect with the next job. Its models must be installed.
+    pub fn configure(&self, setup: Setup) {
+        let _ = self.0.send(Job::Setup(setup));
     }
 
     /// Reads one clip of speech, and blocks until the text is ready.
@@ -221,7 +264,7 @@ impl Live {
 /// Reads a dictation, changing between the two models as the language changes.
 struct Reader<'e> {
     engine: &'e Engine,
-    session: Session<'e>,
+    session: Stream<'e>,
     is_english: bool,
     /// How much sound has come in, and when this session's began, in seconds.
     heard: usize,
@@ -402,7 +445,7 @@ fn seconds(samples: usize) -> f32 {
 }
 
 fn worker(model_dir: PathBuf, jobs: Receiver<Job>) {
-    let mut language = Language::English;
+    let mut setup = Setup::default();
     let mut engine: Option<Arc<Engine>> = None;
     loop {
         let job = match jobs.recv_timeout(UNLOAD_AFTER) {
@@ -418,17 +461,16 @@ fn worker(model_dir: PathBuf, jobs: Receiver<Job>) {
                 let _ = reply.send(());
                 return;
             }
-            Job::Language(new) => {
-                // English alone needs less memory.
-                if new != language {
-                    (language, engine) = (new, None);
+            Job::Setup(new) => {
+                if new != setup {
+                    (setup, engine) = (new, None);
                 }
             }
             Job::Engine(reply) => {
-                let _ = reply.send(ready(&mut engine, &model_dir, language));
+                let _ = reply.send(ready(&mut engine, &model_dir, &setup));
             }
             Job::Transcribe(samples, reply) => {
-                let engine = ready(&mut engine, &model_dir, language);
+                let engine = ready(&mut engine, &model_dir, &setup);
                 let _ = reply.send(engine.and_then(|engine| engine.read(&samples)));
             }
         }
@@ -436,15 +478,11 @@ fn worker(model_dir: PathBuf, jobs: Receiver<Job>) {
 }
 
 /// The models in use, loaded if they aren't yet.
-fn ready(
-    engine: &mut Option<Arc<Engine>>,
-    model_dir: &Path,
-    language: Language,
-) -> Result<Arc<Engine>> {
+fn ready(engine: &mut Option<Arc<Engine>>, model_dir: &Path, setup: &Setup) -> Result<Arc<Engine>> {
     if let Some(engine) = engine {
         return Ok(engine.clone());
     }
-    let new = Arc::new(Engine::load(model_dir, language)?);
+    let new = Arc::new(Engine::load(model_dir, setup)?);
     Ok(engine.insert(new).clone())
 }
 
@@ -621,9 +659,38 @@ impl Splitter {
 }
 
 struct Engine {
-    english: Models,
+    english: English,
     /// For Hindi, if the user chose Hinglish.
     hinglish: Option<Hinglish>,
+    /// The words to favour, the user's own first.
+    words: Vec<String>,
+}
+
+enum English {
+    Tiny(Box<Models>),
+    Parakeet(Parakeet),
+}
+
+/// A dictation as one of the models reads it.
+enum Stream<'e> {
+    Tiny(Box<Session<'e>>),
+    Parakeet(Rereader<'e>),
+}
+
+impl Stream<'_> {
+    fn push(&mut self, samples: &[f32]) -> Vec<Event> {
+        match self {
+            Stream::Tiny(session) => session.push(samples),
+            Stream::Parakeet(rereader) => rereader.push(samples),
+        }
+    }
+
+    fn finish(&mut self) -> Vec<Event> {
+        match self {
+            Stream::Tiny(session) => session.finish(),
+            Stream::Parakeet(rereader) => rereader.finish(),
+        }
+    }
 }
 
 struct Hinglish {
@@ -632,30 +699,46 @@ struct Hinglish {
 }
 
 impl Engine {
-    fn load(dir: &Path, language: Language) -> Result<Self> {
+    fn load(dir: &Path, setup: &Setup) -> Result<Self> {
+        let words = favoured(&setup.words);
         Ok(Self {
-            english: load(dir, model::ENGLISH)?,
-            hinglish: match language {
+            english: match setup.model {
+                SpeechModel::Tinyasr => English::Tiny(Box::new(load(dir, model::ENGLISH)?)),
+                SpeechModel::Parakeet => English::Parakeet(Parakeet::load(dir, &words)?),
+            },
+            hinglish: match setup.language {
                 Language::English => None,
                 Language::Hinglish => Some(Hinglish::load(dir)?),
             },
+            words,
         })
     }
 
-    /// The model for a language, and its name there.
-    fn model(&self, is_english: bool) -> (&Models, &'static str) {
-        match &self.hinglish {
-            Some(hinglish) if !is_english => (&hinglish.hindi, "hi"),
-            _ => (&self.english, "en"),
+    /// TinyASR's model for a language, and its name there. None for Parakeet.
+    fn tiny(&self, is_english: bool) -> Option<(&Models, &'static str)> {
+        match (&self.hinglish, &self.english) {
+            (Some(hinglish), _) if !is_english => Some((&hinglish.hindi, "hi")),
+            (_, English::Tiny(english)) => Some((english, "en")),
+            (_, English::Parakeet(_)) => None,
         }
     }
 
-    fn session(&self, is_english: bool) -> Result<Session<'_>> {
-        let (models, language) = self.model(is_english);
+    fn tiny_words(&self) -> Vec<&str> {
+        let words = self.words.iter().take(MOST_WORDS);
+        words.map(String::as_str).collect()
+    }
+
+    fn session(&self, is_english: bool) -> Result<Stream<'_>> {
+        let Some((models, language)) = self.tiny(is_english) else {
+            let English::Parakeet(parakeet) = &self.english else {
+                unreachable!("TinyASR reads English when Parakeet doesn't");
+            };
+            return Ok(Stream::Parakeet(Rereader::new(parakeet)));
+        };
         let session = Session::new(models, language, Options::default());
         let mut session = session.map_err(|e| anyhow!(e))?;
-        session.set_context_phrases(&words(), FAVOUR);
-        Ok(session)
+        session.set_context_phrases(&self.tiny_words(), FAVOUR);
+        Ok(Stream::Tiny(Box::new(session)))
     }
 
     /// Reads a finished clip. Returns nothing if nobody spoke.
@@ -688,11 +771,17 @@ impl Engine {
     }
 
     fn read_in(&self, is_english: bool, samples: &[f32]) -> Result<String> {
-        let (models, language) = self.model(is_english);
+        let padded = [&[0.0; QUIET], samples, &[0.0; QUIET]];
+        let Some((models, language)) = self.tiny(is_english) else {
+            let English::Parakeet(parakeet) = &self.english else {
+                unreachable!("TinyASR reads English when Parakeet doesn't");
+            };
+            return Ok(join(&clean(parakeet.words(&padded.concat())?, 0.0, true)));
+        };
         let reading = Transcription::new(models, language, DEFAULT_BEAM);
         let mut reading = reading.map_err(|e| anyhow!(e))?;
-        reading.set_context_phrases(&words(), FAVOUR);
-        for part in [&[0.0; QUIET], samples, &[0.0; QUIET]] {
+        reading.set_context_phrases(&self.tiny_words(), FAVOUR);
+        for part in padded {
             reading.push(part);
         }
         reading.finish();
@@ -700,8 +789,184 @@ impl Engine {
     }
 }
 
-fn words() -> Vec<&'static str> {
+pub fn built_in_words() -> Vec<&'static str> {
     WORDS.lines().collect()
+}
+
+/// The user's words, then the built-in ones, each once.
+fn favoured(own: &[String]) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    for word in own.iter().map(|w| w.trim()).chain(WORDS.lines()) {
+        let seen = words.iter().any(|w| w.eq_ignore_ascii_case(word));
+        if !word.is_empty() && !seen {
+            words.push(word.to_string());
+        }
+    }
+    words
+}
+
+/// Without these the engine holds on to the most memory it ever needed, and
+/// keeps the processor busy between steps. It only takes them from a file.
+const ENGINE_SETTINGS: &str = "EnableCpuMemArena=0\n\
+                               SessionConfig.session.intra_op.allow_spinning=0\n";
+
+/// NVIDIA's Parakeet, through sherpa-onnx. It reads finished clips only, so a
+/// dictation reads the speech since the last pause again as it grows.
+struct Parakeet(OfflineRecognizer);
+
+impl Parakeet {
+    fn load(dir: &Path, words: &[String]) -> Result<Self> {
+        let path = |f: &str| Some(dir.join(f).to_string_lossy().into_owned());
+        let settings = dir.join("engine.config");
+        // The engine ends the app if this file is missing.
+        std::fs::write(&settings, ENGINE_SETTINGS).context("could not set up the speech model")?;
+        let mut config = OfflineRecognizerConfig::default();
+        config.model_config.provider = Some(format!("cpu:{}", settings.display()));
+        config.model_config.transducer.encoder = path(model::ENCODER);
+        config.model_config.transducer.decoder = path(model::DECODER);
+        config.model_config.transducer.joiner = path(model::JOINER);
+        config.model_config.model_type = Some("nemo_transducer".into());
+        config.model_config.tokens = path(model::TOKENS);
+        config.model_config.num_threads = THREADS as i32;
+        // It only favours words while it weighs several readings of the sound.
+        config.decoding_method = Some("modified_beam_search".into());
+        config.max_active_paths = 4;
+        config.hotwords_score = PARAKEET_FAVOUR;
+        config.hotwords_file = path("words.txt");
+        config.model_config.modeling_unit = Some("bpe".into());
+        config.model_config.bpe_vocab = path("words.vocab");
+        // How to spell them: the model's own letter groups, most common first.
+        let groups = std::fs::read_to_string(dir.join(model::TOKENS))?;
+        let groups = groups.lines().filter_map(|line| line.split_once(' '));
+        let groups: String = groups.map(|(g, i)| format!("{g}\t-{i}\n")).collect();
+        std::fs::write(dir.join("words.vocab"), groups)?;
+        // It can't spell what isn't in the alphabet it knows.
+        let spellable = |word: &&String| word.chars().all(|c| c.is_ascii_graphic() || c == ' ');
+        let words: Vec<&String> = words.iter().filter(spellable).collect();
+        let words: String = words.iter().map(|word| format!("{word}\n")).collect();
+        std::fs::write(dir.join("words.txt"), words)?;
+        let recognizer = OfflineRecognizer::create(&config);
+        Ok(Self(recognizer.context("could not load the speech model")?))
+    }
+
+    /// The words in `samples`, with times in seconds from their start.
+    fn words(&self, samples: &[f32]) -> Result<Vec<tinyasr::Word>> {
+        let stream = self.0.create_stream();
+        stream.accept_waveform(SAMPLE_RATE, samples);
+        self.0.decode(&stream);
+        let result = stream.get_result();
+        let result = result.ok_or_else(|| anyhow!("the speech model returned nothing"))?;
+        let starts = result.timestamps.unwrap_or_default();
+        let lengths = result.durations.unwrap_or_default();
+        let mut words: Vec<tinyasr::Word> = Vec::new();
+        for (i, token) in result.tokens.iter().enumerate() {
+            let start = starts.get(i).copied().unwrap_or_default();
+            let length = lengths.get(i).copied().filter(|l| *l > 0.0);
+            let end = start + length.unwrap_or(0.08);
+            let joins = !token.starts_with([' ', '\u{2581}']);
+            let text = token.trim_start_matches([' ', '\u{2581}']);
+            match words.last_mut() {
+                Some(word) if joins => {
+                    word.text.push_str(text);
+                    word.end = end;
+                }
+                _ => words.push(tinyasr::Word {
+                    text: text.into(),
+                    start,
+                    end,
+                    join: false,
+                }),
+            }
+        }
+        words.retain(|word| !word.text.is_empty());
+        Ok(words)
+    }
+}
+
+/// Reads a dictation with Parakeet: the speech since the last pause again and
+/// again as it grows. Its words become final at a pause.
+struct Rereader<'e> {
+    parakeet: &'e Parakeet,
+    /// The sound not final yet, and how much came before it.
+    sound: Vec<f32>,
+    before: usize,
+    unread: usize,
+}
+
+impl<'e> Rereader<'e> {
+    fn new(parakeet: &'e Parakeet) -> Self {
+        Self {
+            parakeet,
+            sound: Vec::new(),
+            before: 0,
+            unread: 0,
+        }
+    }
+
+    fn push(&mut self, samples: &[f32]) -> Vec<Event> {
+        self.sound.extend_from_slice(samples);
+        self.unread += samples.len();
+        if self.unread < REREAD {
+            return Vec::new();
+        }
+        self.unread = 0;
+        let words = self.read();
+        let end = seconds(self.before + self.sound.len());
+        let paused = words.last().is_none_or(|word| end - word.end > PAUSE);
+        // Long speech without a pause: the start of it is final.
+        let long = self.sound.len() > LONGEST;
+        if !paused && !long {
+            return vec![Event::Partial {
+                open: words,
+                tail: Vec::new(),
+            }];
+        }
+        let cut = match paused {
+            true => words.len(),
+            false => words.iter().take_while(|w| w.end < end - 2.0).count(),
+        };
+        let open = words[cut..].to_vec();
+        let mut done = words;
+        done.truncate(cut);
+        // Keep a little of the sound before the next word.
+        let keep_from = match done.last() {
+            Some(last) => last.end,
+            None => end - seconds(QUIET),
+        };
+        let drop = ((keep_from * SAMPLE_RATE as f32) as usize).saturating_sub(self.before);
+        let drop = drop.min(self.sound.len());
+        self.sound.drain(..drop);
+        self.before += drop;
+        vec![
+            Event::Commit(done),
+            Event::Partial {
+                open,
+                tail: Vec::new(),
+            },
+        ]
+    }
+
+    fn finish(&mut self) -> Vec<Event> {
+        vec![Event::Commit(self.read())]
+    }
+
+    /// The words in the sound not final yet, timed from the start.
+    fn read(&self) -> Vec<tinyasr::Word> {
+        let words = match self.parakeet.words(&self.sound) {
+            Ok(words) => words,
+            Err(e) => {
+                eprintln!("dictation: {e:#}");
+                Vec::new()
+            }
+        };
+        let from = seconds(self.before);
+        let timed = words.into_iter().map(|word| tinyasr::Word {
+            start: word.start + from,
+            end: word.end + from,
+            ..word
+        });
+        timed.collect()
+    }
 }
 
 impl Hinglish {
@@ -758,7 +1023,9 @@ pub mod tests {
         static DIR: OnceLock<PathBuf> = OnceLock::new();
         DIR.get_or_init(|| {
             let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-model");
-            model::install(&dir, Language::Hinglish, |_| {}).unwrap();
+            for model in [SpeechModel::Tinyasr, SpeechModel::Parakeet] {
+                model::install(&dir, Language::Hinglish, model, |_| {}).unwrap();
+            }
             dir
         })
     }
@@ -912,7 +1179,18 @@ pub mod tests {
     /// Speaks in real time, as a microphone would.
     #[test]
     fn shows_words_while_speaking() {
+        for model in [SpeechModel::Tinyasr, SpeechModel::Parakeet] {
+            println!("{model:?}");
+            speaks_live(model);
+        }
+    }
+
+    fn speaks_live(model: SpeechModel) {
         let transcriber = Transcriber::new(model_dir().into());
+        transcriber.configure(Setup {
+            model,
+            ..Setup::default()
+        });
         let sentences = "I think we should move the launch to next Thursday. The design review \
                          is not finished yet. Please ask the finance team about the budget. \
                          After that, send everyone a short summary of what we decided today. \
@@ -942,7 +1220,10 @@ pub mod tests {
         let steady = join(&steady);
         assert!(steady.contains("customers"), "{steady:?}");
         let stopped = Instant::now();
-        let text = join(&live.finish().unwrap());
+        let words = live.finish().unwrap();
+        let in_order = words.windows(2).all(|pair| pair[0].start <= pair[1].start);
+        assert!(in_order, "{words:?}");
+        let text = join(&words).to_lowercase();
         println!("finished in {:?}: {text}", stopped.elapsed());
         for word in [
             "launch",
@@ -954,7 +1235,8 @@ pub mod tests {
             "week",
             "Tuesday",
         ] {
-            assert_eq!(text.matches(word).count(), 1, "{word:?} in {text:?}");
+            let word = word.to_lowercase();
+            assert_eq!(text.matches(&word).count(), 1, "{word:?} in {text:?}");
         }
         assert!(text.ends_with("morning."), "{text:?}");
         transcriber.close();
@@ -963,13 +1245,32 @@ pub mod tests {
     #[test]
     fn favours_technical_words() {
         let transcriber = Transcriber::new(model_dir().into());
-        // Without the list this says "get rebase", on Mac and Windows.
-        let text = "I ran git rebase and now the commit is gone.";
-        let text = transcriber
-            .transcribe(speak("words", 16_000, text))
-            .unwrap();
-        assert!(text.to_lowercase().contains("git rebase"), "{text:?}");
+        let audio = speak(
+            "words",
+            16_000,
+            "I ran git rebase and now the commit is gone.",
+        );
+        for model in [SpeechModel::Tinyasr, SpeechModel::Parakeet] {
+            transcriber.configure(Setup {
+                model,
+                ..Setup::default()
+            });
+            // Without the list TinyASR says "get rebase", on Mac and Windows.
+            let text = transcriber.transcribe(audio.clone()).unwrap();
+            println!("{model:?}: {text}");
+            assert!(text.to_lowercase().contains("git rebase"), "{text:?}");
+        }
         transcriber.close();
+    }
+
+    #[test]
+    fn puts_the_users_words_first() {
+        let own = ["Ekadanta".to_string(), " ram ".into(), "".into()];
+        let words = favoured(&own);
+        assert_eq!(words[..2], ["Ekadanta", "ram"]);
+        assert!(!words.iter().any(|w| w == "RAM"), "listed twice");
+        let engine_words = favoured(&vec!["word".to_string(); 3]);
+        assert_eq!(engine_words.iter().filter(|w| *w == "word").count(), 1);
     }
 
     #[test]
@@ -990,7 +1291,10 @@ pub mod tests {
     #[cfg(target_os = "macos")] // Windows has no Hindi voice.
     fn changes_model_with_the_language() {
         let transcriber = Transcriber::new(model_dir().into());
-        transcriber.set_language(Language::Hinglish);
+        transcriber.configure(Setup {
+            language: Language::Hinglish,
+            ..Setup::default()
+        });
         let english = "Please send the signed contract to the finance team.";
         let hindi = "मुझे लगता है कि हम लोग कल बाज़ार में मिलेंगे।";
         let pause = vec![0.0; SAMPLE_RATE as usize];
@@ -1026,7 +1330,7 @@ pub mod tests {
     #[test]
     fn transcribes_generated_speech() {
         let start = Instant::now();
-        let engine = Engine::load(model_dir(), Language::English).unwrap();
+        let engine = Engine::load(model_dir(), &Setup::default()).unwrap();
         println!("load: {:?}", start.elapsed());
 
         let run = |audio: Audio| {

@@ -3,22 +3,46 @@
 <meta charset="utf-8">
 <title>Ekadanta</title>
 <link rel="stylesheet" href="style.css">
-<nav aria-label="Pages">
-  <button data-page="home">
-    <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="1.5" width="5" height="8" rx="2.5"/><path d="M3 7.5a5 5 0 0 0 10 0M8 12.5v2"/></svg>Home</button>
-  <button data-page="meetings">
-    <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="6" cy="5" r="2.5"/><path d="M1.5 13.5a4.5 4.5 0 0 1 9 0M10.5 2.8a2.5 2.5 0 0 1 0 4.4M12 9.6a4.5 4.5 0 0 1 2.5 3.9"/></svg>Meetings<span id="recording" hidden><span class="sr">, recording</span></span></button>
-  <button data-page="settings">
-    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5h7M12.5 4.5h2M1.5 11.5h2M7.5 11.5h7"/><circle cx="10.5" cy="4.5" r="2"/><circle cx="5.5" cy="11.5" r="2"/></svg>Settings</button>
-</nav>
+<aside>
+  <div class="brand"><span class="mark" aria-hidden="true"></span>Ekadanta</div>
+  <nav aria-label="Pages">
+    <button data-page="home">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="1.5" width="5" height="8" rx="2.5"/><path d="M3 7.5a5 5 0 0 0 10 0M8 12.5v2"/></svg>Home</button>
+    <button data-page="meetings">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="6" cy="5" r="2.5"/><path d="M1.5 13.5a4.5 4.5 0 0 1 9 0M10.5 2.8a2.5 2.5 0 0 1 0 4.4M12 9.6a4.5 4.5 0 0 1 2.5 3.9"/></svg>Meetings<span id="recording" hidden><span class="sr">, recording</span></span></button>
+    <button data-page="words">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11M2.5 8h7M2.5 12.5h9"/></svg>Words</button>
+    <button data-page="models">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="2"/><path d="M6 1.5v2M10 1.5v2M6 12.5v2M10 12.5v2M1.5 6h2M1.5 10h2M12.5 6h2M12.5 10h2"/></svg>Models</button>
+    <button data-page="settings">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5h7M12.5 4.5h2M1.5 11.5h2M7.5 11.5h7"/><circle cx="10.5" cy="4.5" r="2"/><circle cx="5.5" cy="11.5" r="2"/></svg>Settings</button>
+    <p class="group" data-preview hidden>Previews</p>
+    <button data-page="ai" data-preview hidden>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5l1.6 4.4 4.4 1.6-4.4 1.6L8 13.5l-1.6-4.4L2 7.5l4.4-1.6z"/></svg>AI</button>
+    <button data-page="connectors" data-preview hidden>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.5 9.5l3-3M5 7.5L3.8 8.7a2.5 2.5 0 0 0 3.5 3.5L8.5 11M11 8.5l1.2-1.2a2.5 2.5 0 0 0-3.5-3.5L7.5 5"/></svg>Connectors</button>
+  </nav>
+  <div class="state">
+    <p id="state" role="status"></p>
+    <progress id="progress" max="100" hidden aria-label="Speech model download"></progress>
+    <button id="retry" hidden>Try again</button>
+  </div>
+</aside>
+
 <main>
-  <div role="status"><p id="status" hidden></p></div>
-  <progress id="progress" max="100" hidden aria-label="Speech model download"></progress>
-  <button id="retry" hidden>Try again</button>
+  <p id="status" class="banner" role="alert" hidden></p>
 
   <section id="home" hidden>
-    <h1>Dictate anywhere</h1>
-    <p id="how"></p>
+    <div class="hero">
+      <h1>Dictate anywhere</h1>
+      <p id="how"></p>
+      <p id="where" class="quiet"></p>
+    </div>
+    <div class="tiles">
+      <button class="tile" data-go="models"><small>Speech model</small><span id="tile-model"></span></button>
+      <button class="tile" data-go="models"><small>Language</small><span id="tile-language"></span></button>
+      <button class="tile" data-go="words"><small>Your words</small><span id="tile-words"></span></button>
+    </div>
     <div id="missing"></div>
 
     <div class="row heading">
@@ -59,6 +83,7 @@
         <textarea id="notes" placeholder="Your own notes" aria-label="Your own notes"></textarea>
         <div id="transcript" class="transcript" tabindex="0" aria-label="Live transcript"></div>
       </div>
+      <p id="no-meetings" class="quiet empty" hidden>Your meetings will appear here.</p>
       <ul id="past" class="list"></ul>
     </div>
     <div id="reader" hidden>
@@ -71,6 +96,49 @@
       <time id="date"></time>
       <p id="own-notes"></p>
       <div id="lines" class="transcript"></div>
+    </div>
+  </section>
+
+  <section id="words" hidden>
+    <h1>Words</h1>
+    <p class="quiet">Names, terms and jargon the speech models should listen for. Every model favours them, whichever you choose, and yours come before the built-in ones. Add only what comes out wrong: favouring many words can make ordinary speech worse.</p>
+    <form id="add-word" class="row add">
+      <input id="new-word" placeholder="A word or short phrase, such as Kubernetes or pull request" autocomplete="off" aria-label="New word">
+      <button class="primary">Add</button>
+    </form>
+    <ul id="own-words" class="chips" aria-label="Your words"></ul>
+    <p id="no-words" class="quiet" hidden>You haven't added any words yet.</p>
+    <p id="words-limit" class="quiet" hidden></p>
+    <details>
+      <summary>Built-in words</summary>
+      <ul id="built-in" class="chips quiet-chips"></ul>
+    </details>
+  </section>
+
+  <section id="models" hidden>
+    <h1>Models</h1>
+    <p class="quiet">Everything runs on this computer. Switching keeps your words and settings. A model downloads once, the first time you choose it.</p>
+    <div class="choices" role="radiogroup" aria-label="Speech model">
+      <label class="choice">
+        <input type="radio" name="model" value="tinyasr" data-setting="model">
+        <span class="choice-head"><b>TinyASR</b><span class="badge">Fast</span><span class="size" data-size="tinyasr"></span></span>
+        <span>Words appear about half a second after you say them. Small: 71 MB, about 125 MB of memory while dictating.</span>
+        <small>On real Indian English about 1 word in 5 comes out wrong.</small>
+      </label>
+      <label class="choice">
+        <input type="radio" name="model" value="parakeet" data-setting="model">
+        <span class="choice-head"><b>Parakeet</b><span class="badge">Accurate</span><span class="size" data-size="parakeet"></span></span>
+        <span>NVIDIA's model, better at Indian English and technical words. Words appear about a second after you say them.</span>
+        <small>On real Indian English about 1 word in 6 comes out wrong.</small>
+      </label>
+    </div>
+    <div class="row line">
+      <label for="language">Language
+        <small>Choose Hinglish if you mix Hindi and English. Hindi is read by TinyASR's Hindi model and written in Hindi script (हिन्दी), English by the model above. Downloads 36 MB, once.</small></label>
+      <select id="language" data-setting="language">
+        <option value="english">English</option>
+        <option value="hinglish">Hinglish</option>
+      </select>
     </div>
   </section>
 
@@ -97,19 +165,11 @@
     </div>
     <div class="row line">
       <label for="live-words">Write while you speak
-        <small>On a Mac, if you press to start, types your words where the cursor is and corrects them as it goes. Otherwise shows them on the pill until you finish.</small></label>
+        <small>On a Mac, if you press to start, your words appear where the cursor is as you speak. Click or edit at any time; Ekadanta carries on at the cursor. Otherwise they show on the pill until you finish.</small></label>
       <input type="checkbox" switch id="live-words" data-setting="liveWords">
     </div>
 
     <h2>General</h2>
-    <div class="row line">
-      <label for="language">Language
-        <small>Choose Hinglish if you mix Hindi and English. It writes Hindi in Hindi script (हिन्दी) and English in English. Choosing it downloads 36 MB, once.</small></label>
-      <select id="language" data-setting="language">
-        <option value="english">English</option>
-        <option value="hinglish">Hinglish</option>
-      </select>
-    </div>
     <div class="row line">
       <label for="offer">Offer to take notes when a call starts
         <small>Checks which app is using the microphone. It doesn't listen.</small></label>
@@ -119,10 +179,86 @@
       <label for="login">Open at login</label>
       <input type="checkbox" switch id="login">
     </div>
+    <div class="row line">
+      <label for="previews">Show previews
+        <small>Adds pages that show how AI summaries and connections to to-do apps could work. They are mock-ups: nothing on them works or connects yet.</small></label>
+      <input type="checkbox" switch id="previews" data-setting="previews">
+    </div>
 
     <h2>Permissions</h2>
     <div id="permissions"></div>
     <p class="quiet">Drag the pill to any screen edge while this window is open. Its dot is green while it listens; point at the dot to get a cross.</p>
+  </section>
+
+  <section id="ai" hidden>
+    <h1>AI <span class="badge preview">Preview</span></h1>
+    <p class="quiet">A mock-up of what could come next. Nothing here works yet, and nothing leaves this computer. When it arrives it will be off until you turn it on, and you choose where your words go.</p>
+
+    <h2>Where summaries are made</h2>
+    <div class="choices three">
+      <label class="choice"><input type="radio" name="provider" disabled checked><span class="choice-head"><b>On this computer</b></span><span>A local model through Ollama or LM Studio. Nothing leaves your computer.</span></label>
+      <label class="choice"><input type="radio" name="provider" disabled><span class="choice-head"><b>Claude</b></span><span>Anthropic's API, with your own key.</span></label>
+      <label class="choice"><input type="radio" name="provider" disabled><span class="choice-head"><b>OpenAI</b></span><span>OpenAI's API, with your own key.</span></label>
+    </div>
+    <div class="row line">
+      <label for="mock-key">API key<small>Kept in the system keychain, never in a file.</small></label>
+      <input id="mock-key" type="password" placeholder="sk-…" disabled>
+    </div>
+    <div class="row line">
+      <label>Summarise each meeting when it ends<small>A short summary, the decisions, and action items with owners.</small></label>
+      <input type="checkbox" switch disabled checked>
+    </div>
+    <div class="row line">
+      <label>Let AI apps read your meetings<small>An MCP server, so Claude or another assistant can search your transcripts when you ask it to.</small></label>
+      <input type="checkbox" switch disabled>
+    </div>
+
+    <h2>What a summary could look like</h2>
+    <article class="card mock">
+      <div class="row"><b>Weekly product sync</b><time>Example</time></div>
+      <p>The launch moves to next Thursday because the design review isn't finished. Finance will confirm the budget by Monday.</p>
+      <h3>Decisions</h3>
+      <ul><li>Launch on Thursday, not Tuesday.</li><li>Keep the current pricing for the first month.</li></ul>
+      <h3>Action items</h3>
+      <ul class="todo">
+        <li><input type="checkbox" disabled> Ask finance about the budget <span class="who">Priya · Mon</span></li>
+        <li><input type="checkbox" disabled> Send everyone a summary <span class="who">You · today</span></li>
+        <li><input type="checkbox" disabled> Book the large room for Tuesday <span class="who">Sam</span></li>
+      </ul>
+      <div class="row end"><button disabled>Send to Todoist</button><button disabled>Copy</button></div>
+    </article>
+
+    <h2>Ask about your meetings</h2>
+    <div class="card mock ask">
+      <p class="quiet">“What did we decide about pricing last week?”</p>
+      <div class="row"><input placeholder="Ask anything about your meetings" disabled><button class="primary" disabled>Ask</button></div>
+    </div>
+  </section>
+
+  <section id="connectors" hidden>
+    <h1>Connectors <span class="badge preview">Preview</span></h1>
+    <p class="quiet">A mock-up of sending action items and summaries to the apps you already use. Nothing connects yet. Each connection will be off until you turn it on, and will only send what you choose.</p>
+    <div class="connectors">
+      <div class="card connector"><span class="logo" style="--hue: 210">R</span><b>Apple Reminders</b><small>Action items as reminders, on this Mac.</small><button disabled>Connect</button></div>
+      <div class="card connector"><span class="logo" style="--hue: 200">T</span><b>Things</b><small>Action items in your Things inbox.</small><button disabled>Connect</button></div>
+      <div class="card connector"><span class="logo" style="--hue: 5">T</span><b>Todoist</b><small>Tasks with due dates and owners.</small><button disabled>Connect</button></div>
+      <div class="card connector"><span class="logo" style="--hue: 0; --sat: 0%">N</span><b>Notion</b><small>A page for each meeting, in a database you pick.</small><button disabled>Connect</button></div>
+      <div class="card connector"><span class="logo" style="--hue: 240">L</span><b>Linear</b><small>Issues from action items, in a team you pick.</small><button disabled>Connect</button></div>
+      <div class="card connector"><span class="logo" style="--hue: 140">G</span><b>Google Tasks</b><small>Action items in a task list.</small><button disabled>Connect</button></div>
+      <div class="card connector"><span class="logo" style="--hue: 290">S</span><b>Slack</b><small>Post the summary to a channel you pick.</small><button disabled>Connect</button></div>
+      <div class="card connector"><span class="logo" style="--hue: 30">C</span><b>Calendar</b><small>Name meetings after the event they belong to.</small><button disabled>Connect</button></div>
+    </div>
+    <h2>Rules</h2>
+    <div class="card mock rule">
+      <span>When a meeting ends, put its action items in</span>
+      <select disabled><option>Todoist</option></select>
+      <span>under</span>
+      <select disabled><option>Inbox</option></select>
+    </div>
+    <div class="card mock rule">
+      <span>When I say “remind me to…” while dictating, add it to</span>
+      <select disabled><option>Apple Reminders</option></select>
+    </div>
   </section>
 </main>
 <script src="main.js"></script>

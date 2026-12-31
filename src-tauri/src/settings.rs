@@ -23,10 +23,23 @@ pub enum Language {
     Hinglish,
 }
 
+/// What reads English speech. Hindi is always read by TinyASR.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpeechModel {
+    /// Small and quick: words appear about half a second after they are said.
+    Tinyasr,
+    /// More accurate on Indian English, and slower to show words.
+    Parakeet,
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub language: Language,
+    pub model: SpeechModel,
+    /// Words the models should favour, before the built-in ones.
+    pub words: Vec<String>,
     pub shortcut: String,
     pub mode: Mode,
     /// None picks one automatically.
@@ -38,12 +51,16 @@ pub struct Settings {
     pub keep_dictations: bool,
     /// How many dictations to keep; None keeps all.
     pub keep_last: Option<usize>,
+    /// Shows mock-ups of features still being designed.
+    pub previews: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             language: Language::English,
+            model: SpeechModel::Tinyasr,
+            words: Vec::new(),
             shortcut: shortcut::DEFAULT.into(),
             mode: Mode::Hold,
             microphone: None,
@@ -51,6 +68,7 @@ impl Default for Settings {
             offer_notes: true,
             keep_dictations: false,
             keep_last: Some(10),
+            previews: false,
         }
     }
 }
@@ -96,7 +114,9 @@ pub fn change_settings(
     store: State<Store>,
     settings: Settings,
 ) -> Result<(), String> {
-    let new_language = settings.language != store.get().language;
+    let old = store.get();
+    let reading = (&old.language, &old.model, &old.words);
+    let new_reading = reading != (&settings.language, &settings.model, &settings.words);
     store
         .change(|current| {
             let shortcut = std::mem::take(&mut current.shortcut);
@@ -106,7 +126,7 @@ pub fn change_settings(
             };
         })
         .map_err(|e| e.to_string())?;
-    if new_language {
+    if new_reading {
         install_model(app);
     }
     Ok(())

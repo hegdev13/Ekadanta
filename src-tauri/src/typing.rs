@@ -44,8 +44,10 @@ pub struct Typed {
     spaced: bool,
     /// How many of them are too far back to correct.
     fixed: usize,
-    /// The last word typed before the cursor moved.
+    /// The last word typed before the cursor moved, and whether the first word
+    /// at the cursor starts a sentence.
     before: Option<Word>,
+    starts: Option<bool>,
     /// What the user had touched when the cursor was last in place, what they
     /// have now, and since when.
     rest: Touches,
@@ -82,6 +84,7 @@ impl Typed {
             spaced: false,
             fixed: 0,
             before: None,
+            starts: None,
             rest: now,
             seen: now,
             touched: None,
@@ -106,7 +109,8 @@ impl Typed {
             }
             return false;
         }
-        let new = revise(&self.words[self.fixed..], self.since(words));
+        let since = self.since(words);
+        let new = revise(&self.words[self.fixed..], since);
         match self.put(new, "", Modifiers::empty()) {
             Ok(true) => self.astray = None,
             Ok(false) => {
@@ -163,7 +167,11 @@ impl Typed {
             return Ok(false);
         }
         let began = Instant::now();
-        while !self.put(self.since(words), " ", held)? {
+        loop {
+            let since = self.since(words);
+            if self.put(since, " ", held)? {
+                break;
+            }
             if began.elapsed() > PATIENCE {
                 self.leave();
             }
@@ -191,13 +199,18 @@ impl Typed {
     }
 
     /// What was said after the words that are left alone, tidied up.
-    fn since(&self, words: &[Word]) -> Vec<Word> {
+    fn since(&mut self, words: &[Word]) -> Vec<Word> {
         let last = match self.fixed.checked_sub(1) {
             Some(last) => Some(&self.words[last]),
             None => self.before.as_ref(),
         };
-        let starts = last.is_none_or(|last| ends_sentence(&last.text));
         let from = last.map_or(0, |last| after(words, last));
+        let starts = match self.fixed.checked_sub(1) {
+            Some(last) => ends_sentence(&self.words[last].text),
+            None => *self
+                .starts
+                .get_or_insert_with(|| starts_sentence(&self.before)),
+        };
         tidy_words(&words[from..], starts)
     }
 
@@ -243,7 +256,7 @@ impl Typed {
     fn leave(&mut self) {
         self.before = self.words.pop().or(self.before.take());
         self.words.clear();
-        self.fixed = 0;
+        (self.fixed, self.starts) = (0, None);
         (self.touched, self.astray) = (None, None);
         self.rest = self.seen;
         self.moves += 1;
@@ -285,6 +298,18 @@ impl Typed {
         }
         self.leave();
         false
+    }
+}
+
+/// Whether the cursor is where a sentence starts, going by the text before it
+/// where the app tells, or else by the last word typed.
+fn starts_sentence(before: &Option<Word>) -> bool {
+    match system::before_cursor(2) {
+        Some(text) => {
+            let text = text.trim_end_matches([' ', '\u{a0}']);
+            text.is_empty() || text.ends_with(['.', '?', '!', '\n'])
+        }
+        None => before.as_ref().is_none_or(|word| ends_sentence(&word.text)),
     }
 }
 
@@ -778,6 +803,21 @@ mod tests {
             let end = said("They need the ramp stick for really", 7);
             typed.finish(&end, Modifiers::empty()).unwrap();
             assert_eq!(text(), "We really | need a RAM stick for");
+        }
+    }
+
+    #[test]
+    fn follows_the_sentence_it_joins() {
+        DESK.with_borrow_mut(|desk| desk.tells = true);
+        for (there, typed) in [
+            ("Dear Sam, thanks|", "Dear Sam, thanks for the notes|"),
+            ("Done. |", "Done. For the notes|"),
+            ("|", "For the notes|"),
+        ] {
+            user(there);
+            let mut typed_now = Typed::new();
+            typed_now.follow(&said("for the notes", 0));
+            assert_eq!(text(), typed, "after {there:?}");
         }
     }
 

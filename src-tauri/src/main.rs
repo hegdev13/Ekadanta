@@ -21,8 +21,9 @@ use history::History;
 use meeting::Meetings;
 use overlay::Placement;
 use serde::Serialize;
-use settings::{Language, Store};
+use settings::{Language, SpeechModel, Store};
 use std::{
+    collections::HashMap,
     fs,
     path::PathBuf,
     sync::{
@@ -39,7 +40,7 @@ use tauri::{
     AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_autostart::ManagerExt;
-use transcribe::Transcriber;
+use transcribe::{Setup, Transcriber};
 
 const TRAY: &str = "main";
 const IDLE: Image<'_> = include_image!("icons/tray-idle.png");
@@ -108,7 +109,12 @@ impl App for AppHandle {
     }
 
     fn model_ready(&self) -> bool {
-        model::is_installed(&self.state::<Shared>().model_dir, Language::English)
+        // Until the chosen model is there, TinyASR stands in if it is.
+        let dir = &self.state::<Shared>().model_dir;
+        let chosen = self.state::<Store>().get().model;
+        [chosen, SpeechModel::Tinyasr]
+            .into_iter()
+            .any(|model| model::is_installed(dir, Language::English, model))
     }
 
     fn rest_pill(&self) {
@@ -129,8 +135,8 @@ impl App for AppHandle {
             }
             let window = WebviewWindowBuilder::new(&app, "main", WebviewUrl::default())
                 .title("Ekadanta")
-                .inner_size(760.0, 600.0)
-                .min_inner_size(620.0, 420.0)
+                .inner_size(900.0, 640.0)
+                .min_inner_size(720.0, 460.0)
                 .build();
             match window {
                 Ok(window) => {
@@ -153,19 +159,20 @@ impl App for AppHandle {
     }
 }
 
-/// Switches to the chosen language, after downloading its model if needed.
-/// Until then dictation goes on in the language before it.
+/// Switches to the chosen language, model and words, after downloading the
+/// model if needed. Until then dictation goes on as before.
 fn install_model(app: AppHandle) {
     thread::spawn(move || {
         let shared = app.state::<Shared>();
         let _guard = shared.installing.lock().unwrap();
-        let language = app.state::<Store>().get().language;
-        let missing = !model::is_installed(&shared.model_dir, language);
+        let settings = app.state::<Store>().get();
+        let (language, speech) = (settings.language, settings.model);
+        let missing = !model::is_installed(&shared.model_dir, language, speech);
         if missing {
             app.set_status(Status::Downloading(0));
         }
         let mut last = 0;
-        let result = model::install(&shared.model_dir, language, |percent| {
+        let result = model::install(&shared.model_dir, language, speech, |percent| {
             if percent != last {
                 last = percent;
                 app.set_status(Status::Downloading(percent));
@@ -173,7 +180,7 @@ fn install_model(app: AppHandle) {
         });
         app.set_status(match result {
             Ok(()) => {
-                app.state::<Transcriber>().set_language(language);
+                app.state::<Transcriber>().configure(Setup::from(&settings));
                 Status::Ready
             }
             Err(e) => Status::Failed(e.to_string()),
@@ -189,6 +196,25 @@ fn status(shared: State<Shared>) -> Status {
 #[tauri::command]
 fn retry_install(app: AppHandle) {
     install_model(app);
+}
+
+/// Which English models are on this computer already.
+#[tauri::command]
+fn speech_models(shared: State<Shared>) -> HashMap<SpeechModel, bool> {
+    let models = [SpeechModel::Tinyasr, SpeechModel::Parakeet].into_iter();
+    let installed = |model| model::is_installed(&shared.model_dir, Language::English, model);
+    models.map(|model| (model, installed(model))).collect()
+}
+
+#[tauri::command]
+fn built_in_words() -> Vec<&'static str> {
+    transcribe::built_in_words()
+}
+
+/// A build made for development shows the previews of upcoming features.
+#[tauri::command]
+fn dev_build() -> bool {
+    cfg!(debug_assertions)
 }
 
 #[tauri::command]
@@ -210,6 +236,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "macos")]
     app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
+    // Which permissions macOS gives this copy, since a rebuild can lose them.
+    eprintln!("permissions: {:?}", permissions::permissions());
     let handle = app.handle().clone();
     let data_dir = app.path().app_local_data_dir()?;
     fs::create_dir_all(&data_dir)?;
@@ -271,9 +299,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    let language = app.state::<Store>().get().language;
-    if model::is_installed(&model_dir, language) {
-        app.state::<Transcriber>().set_language(language);
+    let settings = app.state::<Store>().get();
+    if model::is_installed(&model_dir, settings.language, settings.model) {
+        app.state::<Transcriber>().configure(Setup::from(&settings));
     } else {
         install_model(handle.clone());
     }
@@ -290,6 +318,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             status,
             retry_install,
+            speech_models,
+            built_in_words,
+            dev_build,
             audio::microphones,
             settings::settings,
             settings::change_settings,

@@ -972,6 +972,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "bzip2 0.6.1",
  "chrono",
  "cpal",
  "enigo",
@@ -985,6 +986,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sherpa-onnx",
+ "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",

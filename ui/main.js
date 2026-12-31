@@ -12,8 +12,10 @@ function element(tag, text = "", className = "") {
 
 // Pages
 
-const tabs = [...document.querySelectorAll("nav button")];
+const tabs = [...document.querySelectorAll("nav button[data-page]")];
+let current = "home";
 function go(page) {
+  current = page;
   tabs.forEach((tab) => {
     const current = tab.dataset.page === page;
     if (current) tab.setAttribute("aria-current", "page");
@@ -23,18 +25,33 @@ function go(page) {
   if (page !== "settings") stopRecording();
 }
 tabs.forEach((tab) => (tab.onclick = () => go(tab.dataset.page)));
+document.querySelectorAll("[data-go]").forEach((button) => (button.onclick = () => go(button.dataset.go)));
 
 // Setup and dictation status
 
-function showStatus({ kind, value }) {
+const modelNames = { tinyasr: "TinyASR", parakeet: "Parakeet" };
+let status = { kind: "ready" };
+
+function showStatus(next) {
+  status = next;
+  const { kind, value } = next;
+  const model = modelNames[settings?.model] ?? "";
+  $("state").textContent = {
+    downloading: `Downloading ${model}: ${value}%`,
+    ready: `Ready · ${model}`,
+    failed: "Setup didn't finish",
+    error: `Ready · ${model}`,
+  }[kind];
+  $("state").className = { downloading: "busy", failed: "error" }[kind] ?? "";
   $("status").textContent = {
-    downloading: `Downloading the speech model, one time only: ${value}%`,
-    ready: "",
+    downloading: Object.values(installed).some(Boolean)
+      ? "Downloading the speech model, one time only. Until it's done, dictation uses the model you had."
+      : "Downloading the speech model, one time only.",
     failed: `Setup didn't finish: ${value}`,
     error: value,
-  }[kind];
+  }[kind] ?? "";
   $("status").hidden = kind === "ready";
-  $("status").className = kind === "failed" || kind === "error" ? "error" : "";
+  $("status").className = kind === "failed" || kind === "error" ? "banner error" : "banner";
   $("progress").hidden = kind !== "downloading";
   $("progress").value = kind === "downloading" ? value : 0;
   $("retry").hidden = kind !== "failed";
@@ -50,20 +67,41 @@ listen("status", (event) => showStatus(event.payload)).then(() => invoke("status
 let settings;
 const controls = [...document.querySelectorAll("[data-setting]")];
 
+let dev = false; // a developer build shows the previews whatever the setting
+
 function showSettings() {
   for (const control of controls) {
     const value = settings[control.dataset.setting];
     if (control.type === "checkbox") control.checked = value;
+    else if (control.type === "radio") control.checked = control.value === value;
     else control.value = value ?? "";
   }
   $("keys").replaceChildren(...keyCaps(settings.shortcut));
+  const hold = settings.mode === "hold";
   $("how").replaceChildren(
-    settings.mode === "hold" ? "Hold " : "Press ",
+    hold ? "Hold " : "Press ",
     ...keyCaps(settings.shortcut),
-    settings.mode === "hold" ? " in any app, speak, and let go." : " in any app, speak, and press it again.",
+    hold ? " in any app, speak, and let go." : " in any app, speak, and press it again.",
     " Esc cancels.",
   );
+  $("where").textContent = isMac && !hold && settings.liveWords
+    ? "Your words appear where the cursor is while you speak. Click or fix a word at any time, then keep talking."
+    : "Your words are typed where the cursor is when you finish.";
+  $("tile-model").textContent = modelNames[settings.model];
+  $("tile-language").textContent = settings.language === "hinglish" ? "Hinglish" : "English";
+  $("tile-words").textContent = settings.words.length ? `${settings.words.length} of your own` : "Add your own";
+  const previews = settings.previews || dev;
+  document.querySelectorAll("[data-preview]").forEach((node) => (node.hidden = !previews));
+  if (!previews && ["ai", "connectors"].includes(current)) go("settings");
+  showStatus(status);
+  showWords();
   showDictations();
+}
+
+async function save() {
+  await invoke("change_settings", { settings }).catch(showError);
+  showSettings();
+  showModels();
 }
 
 for (const control of controls) {
@@ -72,10 +110,54 @@ for (const control of controls) {
     let value = control.type === "checkbox" ? control.checked : control.value || null;
     if (name === "keepLast" && value) value = Number(value);
     settings[name] = value;
-    await invoke("change_settings", { settings }).catch(showError);
-    showSettings();
+    await save();
   };
 }
+
+// Models: which are on this computer already
+
+const sizes = { tinyasr: "71 MB", parakeet: "108 MB" };
+let installed = {};
+async function showModels() {
+  installed = await invoke("speech_models").catch(() => ({}));
+  document.querySelectorAll("[data-size]").forEach((node) => {
+    const model = node.dataset.size;
+    node.textContent = installed[model] ? "Downloaded" : `${sizes[model]} download`;
+  });
+}
+
+// Words the models should favour
+
+let builtIn = [];
+const MOST = 64; // TinyASR uses no more than this
+
+function showWords() {
+  const own = settings.words;
+  $("own-words").replaceChildren(...own.map((word) => {
+    const [item, remove] = [element("li", word), element("button", "×")];
+    remove.ariaLabel = remove.title = `Remove ${word}`;
+    remove.onclick = () => {
+      settings.words = settings.words.filter((w) => w !== word);
+      save();
+    };
+    item.append(remove);
+    return item;
+  }));
+  $("no-words").hidden = own.length > 0;
+  const total = own.length + builtIn.filter((w) => !own.some((o) => o.toLowerCase() === w.toLowerCase())).length;
+  $("words-limit").hidden = total <= MOST;
+  $("words-limit").textContent = `TinyASR listens for the first ${MOST} words, yours first, so ${total - MOST} of the built-in ones are left out with it. Parakeet uses all of them.`;
+  $("built-in").replaceChildren(...builtIn.map((word) => element("li", word)));
+}
+
+$("add-word").onsubmit = (event) => {
+  event.preventDefault();
+  const word = $("new-word").value.trim().replace(/\s+/g, " ");
+  $("new-word").value = "";
+  if (!word || settings.words.some((w) => w.toLowerCase() === word.toLowerCase())) return;
+  settings.words = [...settings.words, word];
+  save();
+};
 
 async function showMicrophones() {
   const all = await invoke("microphones");
@@ -237,6 +319,7 @@ async function showMeeting(meeting) {
   if (opening || !meeting) $("notes").value = meeting?.notes ?? "";
   startedAt = meeting ? Date.now() - meeting.elapsed * 1000 : null;
   $("start").hidden = $("hint").hidden = $("past").hidden = !!meeting;
+  if (meeting) $("no-meetings").hidden = true;
   $("stop").hidden = $("clock").hidden = $("live").hidden = $("recording").hidden = !meeting;
   $("start").disabled = $("stop").disabled = false;
   $("stop").textContent = "Stop";
@@ -296,6 +379,7 @@ $("skip").onclick = () => name("");
 
 async function showPast() {
   const past = await invoke("past_meetings");
+  $("no-meetings").hidden = past.length > 0 || startedAt !== null;
   $("past").replaceChildren(...past.map((meeting) => {
     const [item, body, open] = [element("li"), element("div"), element("button", "Open")];
     body.append(element("p", meeting.title ?? "Meeting"), element("time", span(meeting)));
@@ -369,12 +453,13 @@ $("notes").oninput = () => startedAt !== null && invoke("edit_meeting", { notes:
 async function refresh() {
   showPermissions();
   showMicrophones(); // devices come and go
+  showModels();
   $("login").checked = await invoke("opens_at_login").catch(() => false);
 }
 
 go("home");
-invoke("settings").then((saved) => {
-  settings = saved;
+Promise.all([invoke("settings"), invoke("built_in_words"), invoke("dev_build")]).then(([saved, words, isDev]) => {
+  [settings, builtIn, dev] = [saved, words, isDev];
   showSettings();
   refresh();
   window.addEventListener("focus", refresh);
