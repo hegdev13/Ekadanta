@@ -19,8 +19,8 @@ span { display: none; font-size: 13px; white-space: nowrap; }
 .idle #meter:active { cursor: grabbing; }
 .idle i, .starting i, .transcribing i { background: #ffffffb0; }
 .transcribing i { animation: wave 900ms ease-in-out infinite; }
-.nospeech i { display: none; }
-.nospeech span { display: block; }
+.nospeech i, .copied i { display: none; }
+.nospeech span, .copied span { display: block; }
 @keyframes wave { 50% { transform: scaleY(.45); } }
 @keyframes wave-x { 50% { transform: scaleX(.45); } }
 

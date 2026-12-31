@@ -1,5 +1,7 @@
 //! Small, safe corrections to dictated text. Nothing here guesses at meaning.
 
+use crate::transcribe::{join, Word};
+
 const FILLERS: [&str; 9] = ["um", "umm", "uh", "uhh", "uhm", "erm", "hmm", "hmmm", "mhm"];
 /// Said to win time, when commas set them apart.
 const ASIDES: [&str; 2] = ["you know", "i mean"];
@@ -16,16 +18,28 @@ const RESTARTS: [&str; 16] = [
     "what", "you", "your",
 ];
 
-/// Removes hesitations, false starts and stuttered words, and starts with a
-/// capital.
+/// Tidies a whole text.
 pub fn tidy(text: &str) -> String {
-    let mut words: Vec<String> = Vec::new();
-    for word in text.split_whitespace() {
-        let bare = bare(word);
+    let words = text.split_whitespace().map(|word| Word {
+        text: word.into(),
+        start: 0.0,
+        end: 0.0,
+        settled: true,
+    });
+    join(&tidy_words(&words.collect::<Vec<_>>(), true))
+}
+
+/// Removes hesitations, false starts and stuttered words, and capitalizes the
+/// starts of sentences. `starts` tells whether the first word is one.
+pub fn tidy_words(said: &[Word], mut starts: bool) -> Vec<Word> {
+    let mut words: Vec<Word> = Vec::new();
+    for word in said {
+        let bare = bare(&word.text);
         if FILLERS.contains(&bare.as_str()) {
             // Keep the end of the sentence that a filler closed.
-            let end = word.chars().last().filter(|c| ".?!".contains(*c));
-            if let (Some(end), Some(last)) = (end, words.last_mut()) {
+            let end = word.text.chars().last().filter(|c| ".?!".contains(*c));
+            let last = words.last_mut().map(|word| &mut word.text);
+            if let (Some(end), Some(last)) = (end, last) {
                 last.truncate(last.trim_end_matches([',', ';', '-']).len());
                 if last.ends_with(char::is_alphanumeric) {
                     last.push(end);
@@ -35,51 +49,53 @@ pub fn tidy(text: &str) -> String {
         }
         if let Some(last) = words.last_mut() {
             // "the the" but not "the, the" or "to. To".
-            if last.to_lowercase() == bare && STUTTERS.contains(&bare.as_str()) {
-                last.clear();
-                last.push_str(word);
+            if last.text.to_lowercase() == bare && STUTTERS.contains(&bare.as_str()) {
+                *last = word.clone();
                 continue;
             }
         }
-        words.push(word.to_string());
+        words.push(word.clone());
         drop_aside(&mut words);
         drop_restart(&mut words);
     }
-    let mut starts = true;
     for word in &mut words {
         if starts {
-            capitalize(word);
+            capitalize(&mut word.text);
         }
-        starts = word.ends_with(['.', '?', '!']) && !word.trim_end_matches('.').contains('.');
+        starts = ends_sentence(&word.text);
     }
-    words.join(" ")
+    words
+}
+
+pub fn ends_sentence(word: &str) -> bool {
+    word.ends_with(['.', '?', '!']) && !word.trim_end_matches('.').contains('.')
 }
 
 /// Drops the last two words if they are an aside between commas.
-fn drop_aside(words: &mut Vec<String>) {
+fn drop_aside(words: &mut Vec<Word>) {
     let Some(start) = words.len().checked_sub(2) else {
         return;
     };
-    let aside = words[start..].join(" ").to_lowercase();
-    let apart = start == 0 || words[start - 1].ends_with([',', '.', '?', '!']);
+    let aside = join(&words[start..]).to_lowercase();
+    let apart = start == 0 || words[start - 1].text.ends_with([',', '.', '?', '!']);
     if apart && aside.strip_suffix(',').is_some_and(|a| ASIDES.contains(&a)) {
         words.truncate(start);
     }
 }
 
 /// Drops the first of two copies of the last two to four words.
-fn drop_restart(words: &mut Vec<String>) {
+fn drop_restart(words: &mut Vec<Word>) {
     for length in 2..=4 {
         let Some(first) = words.len().checked_sub(2 * length) else {
             return;
         };
         let second = first + length;
-        let said: Vec<String> = words[first..].iter().map(|w| bare(w)).collect();
+        let said: Vec<String> = words[first..].iter().map(|w| bare(&w.text)).collect();
         if said[..length] == said[length..]
             && said.iter().any(|w| RESTARTS.contains(&w.as_str()))
             && !words[first..second]
                 .iter()
-                .any(|w| w.ends_with(['.', '?', '!']))
+                .any(|w| w.text.ends_with(['.', '?', '!']))
         {
             words.drain(first..second);
             return;

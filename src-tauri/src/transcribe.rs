@@ -15,7 +15,7 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
-use tinyasr::{lid, Event, Models, Options, Session, Transcription, Word, DEFAULT_BEAM};
+use tinyasr::{lid, Event, Models, Options, Session, Transcription, DEFAULT_BEAM};
 
 pub const SAMPLE_RATE: i32 = 16_000;
 const UNLOAD_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -68,6 +68,21 @@ impl Audio {
     pub fn is_blocked(&self) -> bool {
         self.samples.iter().all(|s| *s == 0.0)
     }
+}
+
+/// A word, and when it was said in seconds from the start of the recording.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Word {
+    pub text: String,
+    pub start: f32,
+    pub end: f32,
+    /// Whether the model has finished with it.
+    pub settled: bool,
+}
+
+pub fn join(words: &[Word]) -> String {
+    let texts: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
+    texts.join(" ")
 }
 
 /// Turns audio into 16 kHz, piece by piece. The rate may change along the way,
@@ -143,13 +158,13 @@ pub struct Live {
     converter: Converter,
     sound: Sender<Vec<f32>>,
     so_far: Arc<Mutex<SoFar>>,
-    reader: JoinHandle<Result<String>>,
+    reader: JoinHandle<Result<Vec<Word>>>,
 }
 
 #[derive(Default)]
 struct SoFar {
     text: String,
-    steady: String,
+    steady: Vec<Word>,
 }
 
 impl Live {
@@ -165,8 +180,8 @@ impl Live {
                 samples.extend(arriving.try_iter().flatten());
                 reader.push(&samples)?;
                 *shared.lock().unwrap() = SoFar {
-                    text: reader.words().0.join(" "),
-                    steady: reader.steady.words.join(" "),
+                    text: join(&reader.words()),
+                    steady: reader.steady.words.clone(),
                 };
             }
             reader.finish()
@@ -190,29 +205,29 @@ impl Live {
         self.so_far.lock().unwrap().text.clone()
     }
 
-    /// The part of `text` that is unlikely to change.
-    pub fn steady(&self) -> String {
+    /// The words that are unlikely to change.
+    pub fn steady(&self) -> Vec<Word> {
         self.so_far.lock().unwrap().steady.clone()
     }
 
     /// Blocks until everything is transcribed.
-    pub fn finish(self) -> Result<String> {
+    pub fn finish(self) -> Result<Vec<Word>> {
         drop(self.sound);
-        let text = self.reader.join();
-        text.map_err(|_| anyhow!("the speech model stopped working"))?
+        let words = self.reader.join();
+        words.map_err(|_| anyhow!("the speech model stopped working"))?
     }
 }
 
 /// Reads a dictation, changing between the two models as the language changes.
 struct Reader<'e> {
     engine: &'e Engine,
-    /// The words said before the last change of language.
-    settled: Vec<String>,
     session: Session<'e>,
     is_english: bool,
-    /// How much of the sound this session has heard, its final words and the
-    /// ones that can still change.
+    /// How much sound has come in, and when this session's began, in seconds.
     heard: usize,
+    from: f32,
+    /// The words the model has finished with, and the ones that can still
+    /// change.
     done: Vec<Word>,
     open: Vec<Word>,
     steady: Steady,
@@ -226,10 +241,10 @@ impl<'e> Reader<'e> {
     fn new(engine: &'e Engine) -> Result<Self> {
         let mut reader = Self {
             engine,
-            settled: Vec::new(),
             session: engine.session(true)?,
             is_english: true,
             heard: 0,
+            from: -seconds(QUIET),
             done: Vec::new(),
             open: Vec::new(),
             steady: Steady::default(),
@@ -241,6 +256,7 @@ impl<'e> Reader<'e> {
     }
 
     fn push(&mut self, samples: &[f32]) -> Result<()> {
+        self.heard += samples.len();
         self.hear(samples);
         if let Some(hinglish) = &self.engine.hinglish {
             self.recent.extend(samples);
@@ -252,49 +268,48 @@ impl<'e> Reader<'e> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<String> {
+    fn finish(mut self) -> Result<Vec<Word>> {
         if let Some(hinglish) = &self.engine.hinglish {
             self.check_language(hinglish)?;
         }
         let events = self.session.finish();
         self.take(events);
-        let mut text = self.words().0.join(" ");
-        if text.ends_with(char::is_alphanumeric) {
-            text.push('.');
+        let mut words = self.words();
+        if let Some(last) = words.last_mut() {
+            if last.text.ends_with(char::is_alphanumeric) {
+                last.text.push('.');
+            }
         }
-        Ok(text)
+        Ok(words)
     }
 
     fn hear(&mut self, samples: &[f32]) {
-        self.heard += samples.len();
         let events = self.session.push(samples);
         self.take(events);
     }
 
     fn take(&mut self, events: Vec<Event>) {
+        let mut changed = false;
         for event in events {
             match event {
                 Event::Commit(words) => {
-                    self.done.extend(words);
+                    self.done.extend(clean(words, self.from, true));
                     self.open.clear();
                 }
                 Event::Partial { open, tail } => {
-                    self.open = [open, tail].concat();
-                    let (words, last) = self.words();
-                    self.steady.update(words, last);
+                    self.open = clean([open, tail].concat(), self.from, false);
                 }
-                _ => {}
+                _ => continue,
             }
+            changed = true;
+        }
+        if changed {
+            self.steady.update(self.words());
         }
     }
 
-    /// Every word so far, and how many of them are final.
-    fn words(&self) -> (Vec<String>, usize) {
-        let mut words = self.settled.clone();
-        words.extend(texts(&self.done));
-        let last = words.len();
-        words.extend(texts(&self.open));
-        (words, last)
+    fn words(&self) -> Vec<Word> {
+        [self.done.clone(), self.open.clone()].concat()
     }
 
     /// Reads the speech since the last pause again if it turns out to be in
@@ -308,14 +323,13 @@ impl<'e> Reader<'e> {
                 continue;
             }
             let again = self.recent[range.start..].to_vec();
-            let start = (self.heard - again.len()) as f32 / SAMPLE_RATE as f32;
+            let start = seconds(self.heard - again.len());
             self.done.append(&mut self.open);
             self.done
                 .retain(|word| (word.start + word.end) / 2.0 < start);
-            self.settled.extend(texts(&self.done));
-            self.done.clear();
+            self.done.iter_mut().for_each(|word| word.settled = true);
             self.session = self.engine.session(is_english)?;
-            (self.is_english, self.heard) = (is_english, 0);
+            (self.is_english, self.from) = (is_english, start - seconds(QUIET));
             self.hear(&[0.0; QUIET]);
             self.hear(&again);
         }
@@ -333,21 +347,22 @@ impl<'e> Reader<'e> {
 /// missing from the next reading stays, because it usually comes back.
 #[derive(Default)]
 struct Steady {
-    words: Vec<String>,
+    words: Vec<Word>,
     /// The latest first.
-    readings: VecDeque<Vec<String>>,
+    readings: VecDeque<Vec<Word>>,
 }
 
 impl Steady {
-    /// Takes in a new reading, whose first `last` words are final.
-    fn update(&mut self, now: Vec<String>, last: usize) {
+    fn update(&mut self, now: Vec<Word>) {
+        let last = now.iter().take_while(|word| word.settled).count();
         self.readings.push_front(now);
         self.readings.truncate(CORRECT_AFTER);
         let now = &self.readings[0];
         // Commas and capitals come and go, so they don't count.
-        let same = |a: &[String]| {
+        let same = |a: &[Word]| {
             let pairs = a.iter().zip(now);
-            pairs.take_while(|(a, b)| bare(a) == bare(b)).count()
+            let same = pairs.take_while(|(a, b)| bare(&a.text) == bare(&b.text));
+            same.count()
         };
         let agreed = |count| {
             let all = self.readings.iter().take(count).map(|r| same(r));
@@ -370,11 +385,20 @@ impl Steady {
     }
 }
 
-/// The words alone. The model marks a sentence that sounds unfinished with
-/// dots, which nobody wants in their text.
-fn texts(words: &[Word]) -> impl Iterator<Item = String> + '_ {
-    let texts = words.iter().map(|word| word.text.trim_end_matches("..."));
-    texts.filter(|text| !text.is_empty()).map(String::from)
+/// The model's words, with times that count from `from` seconds. It marks a
+/// sentence that sounds unfinished with dots, which nobody wants in their text.
+fn clean(words: Vec<tinyasr::Word>, from: f32, settled: bool) -> Vec<Word> {
+    let words = words.iter().map(|word| Word {
+        text: word.text.trim_end_matches("...").into(),
+        start: from + word.start,
+        end: from + word.end,
+        settled,
+    });
+    words.filter(|word| !word.text.is_empty()).collect()
+}
+
+fn seconds(samples: usize) -> f32 {
+    samples as f32 / SAMPLE_RATE as f32
 }
 
 fn worker(model_dir: PathBuf, jobs: Receiver<Job>) {
@@ -456,7 +480,6 @@ pub struct Clip {
 impl Clip {
     /// Where each stretch of speech is, in seconds from the start of the recording.
     pub fn speech(&self) -> Vec<Range<f32>> {
-        let seconds = |samples| samples as f32 / SAMPLE_RATE as f32;
         let speech = self.speech.iter();
         speech.map(|s| seconds(s.start)..seconds(s.end)).collect()
     }
@@ -673,8 +696,7 @@ impl Engine {
             reading.push(part);
         }
         reading.finish();
-        let words: Vec<Word> = reading.flatten().collect();
-        Ok(texts(&words).collect::<Vec<_>>().join(" "))
+        Ok(join(&clean(reading.flatten().collect(), 0.0, true)))
     }
 }
 
@@ -739,6 +761,18 @@ pub mod tests {
             model::install(&dir, Language::Hinglish, |_| {}).unwrap();
             dir
         })
+    }
+
+    /// Words said half a second apart, the first `settled` of them for good.
+    pub fn said(text: &str, settled: usize) -> Vec<Word> {
+        let words = text.split_whitespace().enumerate();
+        let word = |(i, text): (usize, &str)| Word {
+            text: text.into(),
+            start: i as f32 / 2.0,
+            end: i as f32 / 2.0 + 0.4,
+            settled: i < settled,
+        };
+        words.map(word).collect()
     }
 
     /// Speaks `text` with the system voice and returns the audio.
@@ -809,9 +843,8 @@ pub mod tests {
     fn types_only_steady_words() {
         let mut steady = Steady::default();
         let mut typed = |reading: &str, last| {
-            let words = reading.split_whitespace().map(String::from).collect();
-            steady.update(words, last);
-            steady.words.join(" ")
+            steady.update(said(reading, last));
+            join(&steady.words)
         };
         assert_eq!(typed("We need", 0), "", "one reading is not enough");
         assert_eq!(typed("We need a ramp", 0), "We need");
@@ -906,9 +939,10 @@ pub mod tests {
         }
         let (text, steady) = (live.text(), live.steady());
         println!("first words after {first:?}; by the end {steady:?} of {text:?}");
+        let steady = join(&steady);
         assert!(steady.contains("customers"), "{steady:?}");
         let stopped = Instant::now();
-        let text = live.finish().unwrap();
+        let text = join(&live.finish().unwrap());
         println!("finished in {:?}: {text}", stopped.elapsed());
         for word in [
             "launch",
@@ -976,7 +1010,7 @@ pub mod tests {
             })
             .unwrap();
         }
-        let live = live.finish().unwrap();
+        let live = join(&live.finish().unwrap());
         let whole = transcriber.transcribe(Audio {
             samples,
             sample_rate: SAMPLE_RATE,

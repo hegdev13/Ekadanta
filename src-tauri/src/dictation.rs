@@ -8,8 +8,8 @@ use crate::{
     overlay::{self, State},
     settings::{Mode, Store},
     shortcut,
-    tidy::tidy,
-    transcribe::{Live, Transcriber},
+    tidy::tidy_words,
+    transcribe::{join, Live, Transcriber, Word},
     typing::{self, Typed},
     App, Status,
 };
@@ -119,9 +119,8 @@ impl Session {
             return String::new();
         }
         let text = self.live.text();
-        let steady = self.live.steady();
         match &mut self.typed {
-            Some(typed) => match typed.follow(&tidy(&steady)) {
+            Some(typed) => match typed.follow(&self.live.steady()) {
                 true => String::new(),
                 false => text,
             },
@@ -166,8 +165,8 @@ impl Session {
         }
     }
 
-    /// Blocks until the text is ready.
-    fn finish(mut self) -> Result<String> {
+    /// Blocks until every word is there.
+    fn finish(mut self) -> Result<Vec<Word>> {
         // People often let go while finishing the last word.
         if self.level > SPEAKING {
             thread::sleep(LAST_WORD);
@@ -180,15 +179,15 @@ impl Session {
             bail!(MICROPHONE_BLOCKED);
         }
         let stopped = Instant::now();
-        let text = tidy(&self.live.finish()?);
+        let words = self.live.finish()?;
         // Never log the words themselves.
         eprintln!(
-            "dictation: {seconds:.1}s, loudest {:.2}, {} characters after {:?}",
+            "dictation: {seconds:.1}s, loudest {:.2}, {} words after {:?}",
             self.loudest,
-            text.len(),
+            words.len(),
             stopped.elapsed()
         );
-        Ok(text)
+        Ok(words)
     }
 }
 
@@ -275,18 +274,25 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Event> {
                     if let Some(typed) = &mut typed {
                         typed.resume();
                     }
-                    match done.finish() {
-                        Ok(text) if text.is_empty() => {
+                    let words = done.finish();
+                    let text = words.map(|words| (join(&tidy_words(&words, true)), words));
+                    match text {
+                        Ok((text, _)) if text.is_empty() => {
                             take_back(typed);
                             let _ = overlay::show(&app, State::NoSpeech, "");
                             notice = Some(Instant::now() + NOTICE);
                         }
-                        Ok(text) => {
+                        Ok((text, words)) => {
                             app.rest_pill();
-                            let typed = insert(&app, typed, &text);
+                            let typed = insert(&app, typed, &words, &text);
                             history::add(&app, &text);
-                            if let Err(e) = typed {
-                                app.report_error(&e);
+                            match typed {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    let _ = overlay::show(&app, State::Copied, "");
+                                    notice = Some(Instant::now() + NOTICE);
+                                }
+                                Err(e) => app.report_error(&e),
                             }
                         }
                         Err(e) => {
@@ -299,6 +305,7 @@ pub fn start(app: AppHandle, transcriber: Transcriber) -> Sender<Event> {
                     notice = None;
                     if let Some(mut session) = session.take() {
                         if let Some(typed) = &mut session.typed {
+                            typed.pause();
                             typed.resume();
                         }
                         take_back(session.typed);
@@ -334,20 +341,27 @@ pub fn dismiss_pill(events: Managed<Events>) {
 
 /// Types into the active app, or finishes what is there already. The clipboard
 /// is left alone, because macOS asks for permission before an app may read it.
-/// If typing isn't allowed yet, the text goes to the clipboard instead.
-fn insert(app: &AppHandle, typed: Option<Typed>, text: &str) -> Result<()> {
+/// If typing isn't allowed yet, or nothing there takes text, the text goes to
+/// the clipboard instead. Returns whether it was typed.
+fn insert(app: &AppHandle, typed: Option<Typed>, words: &[Word], text: &str) -> Result<bool> {
     // So the next dictation doesn't run into this one.
     let text = format!("{text} ");
     let held = shortcut::modifiers(app);
     let result = match typed {
-        Some(typed) => typed.finish(&text, held),
+        Some(typed) => typed.finish(words, held),
         None => typing::insert(&text, held),
     };
-    if let Err(e) = result {
-        Clipboard::new()?.set_text(text)?;
-        return Err(e.context(TYPING_BLOCKED));
+    match result {
+        Ok(true) => Ok(true),
+        Ok(false) => {
+            Clipboard::new()?.set_text(text)?;
+            Ok(false)
+        }
+        Err(e) => {
+            Clipboard::new()?.set_text(text)?;
+            Err(e.context(TYPING_BLOCKED))
+        }
     }
-    Ok(())
 }
 
 /// Removes what was typed while speaking, if the cursor is still there.

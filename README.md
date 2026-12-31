@@ -6,7 +6,7 @@ Local speech to text for Mac and Windows. Dictate into any app, or transcribe a 
 
 ## Use it
 
-**Dictate:** hold **Ctrl+Shift+Space**, speak, then let go. In **Settings** you can choose another shortcut, or press once to start and again to finish. A small pill shows your words as you speak, and the finished text is typed into the active app without hesitations such as "um" or false starts. On a Mac, if you press once to start, your words are typed straight into the active app while you speak, and corrected as you go. Press a key or click, and it stops correcting, so your own text is safe. Technical words such as RAM, JSON or Postgres are favoured over similar ordinary ones. Its dot is green while it listens. Point at the dot to get a cross, which cancels the dictation, as Esc does. To move the pill, open Ekadanta from the menu bar or tray and drag it to any screen edge.
+**Dictate:** hold **Ctrl+Shift+Space**, speak, then let go. In **Settings** you can choose another shortcut, or press once to start and again to finish. The text is typed into the active app without hesitations such as "um" or false starts. On a Mac, if you press once to start, it appears there while you speak, and the last few words are corrected as you go. You can click somewhere else or change a word at any time: once you stop, Ekadanta goes on at the cursor and leaves everything before that as it is. If nothing there takes text, such as a button or a page with no text box, your words wait on the pill until you click into one. If you finish before that, they go to the clipboard and the pill says Copied. If you hold the shortcut, and on Windows, a small pill shows your words until you finish. Technical words such as RAM, JSON or Postgres are favoured over similar ordinary ones. The pill's dot is green while it listens. Point at the dot to get a cross, which cancels the dictation, as Esc does. To move the pill, open Ekadanta from the menu bar or tray and drag it to any screen edge.
 
 With Bluetooth headphones, dictation uses the computer's own microphone, which starts at once instead of after a second or two. Choose another under **Microphone** in **Settings**.
 
@@ -28,7 +28,7 @@ macOS asks for each one the first time it is needed, and **Settings** shows wher
 | Device Control and Data Access (called Accessibility before macOS 27) | Typing the text into the app you're using, and seeing who is speaking in Zoom | Dictated text goes to your clipboard to paste yourself, and other people are called "Them" |
 | System Audio Recording | Hearing the other side of a meeting | Meetings contain only your side |
 
-Ekadanta does not need to record your screen or read your clipboard, and it needs no administrator rights. While it types as you speak on a Mac, it counts key presses and clicks, never which ones, and checks that the text before the cursor is still what it typed. Windows has only the microphone setting, which is usually already on.
+Ekadanta does not need to record your screen or read your clipboard, and it needs no administrator rights. While it types as you speak on a Mac, it counts key presses and clicks, never which ones, and looks at the text right before the cursor, to see whether it is still what it typed. Windows has only the microphone setting, which is usually already on.
 
 ## Build it
 

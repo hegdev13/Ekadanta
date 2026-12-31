@@ -3,7 +3,8 @@ const $ = (id) => document.getElementById(id);
 const [pill, meter, close, bubble, words] = ["pill", "meter", "close", "bubble", "text"].map($);
 const bars = [...meter.querySelectorAll("i")];
 const levels = bars.map(() => 0);
-const labels = { idle: "Ekadanta", starting: "Wait", listening: "Listening", transcribing: "Transcribing", nospeech: "No speech heard" };
+const labels = { idle: "Ekadanta", starting: "Wait", listening: "Listening", transcribing: "Transcribing", nospeech: "No speech heard", copied: "No text box, so the text was copied" };
+const notices = { nospeech: "No speech", copied: "Copied" };
 bars.forEach((bar, i) => (bar.style.animationDelay = `${i * 70}ms`));
 
 const setEdge = (edge) => (document.body.dataset.edge = edge);
@@ -20,6 +21,7 @@ window.__TAURI__.event.listen("pill", ({ payload: { state, level, text, edge, of
   else levels.fill(0);
   bars.forEach((bar, i) => bar.style.setProperty("--level", 0.16 + 0.84 * levels[i]));
   bubble.hidden = state === "idle" || !text;
+  if (notices[state]) $("notice").textContent = notices[state];
   if (words.textContent !== text) words.textContent = text;
 });
 

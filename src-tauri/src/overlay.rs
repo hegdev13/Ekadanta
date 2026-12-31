@@ -37,6 +37,8 @@ pub enum State {
     Listening(f32),
     Transcribing,
     NoSpeech,
+    /// Nothing took text, so it went to the clipboard.
+    Copied,
 }
 
 /// A usable screen area in logical pixels, clear of the Dock or taskbar.
