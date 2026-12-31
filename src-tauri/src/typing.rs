@@ -26,6 +26,9 @@ const HANDS_OFF: Duration = Duration::from_millis(700);
 const WAIT: Duration = Duration::from_secs(3);
 /// How long the active app may take to show the last words typed.
 const PATIENCE: Duration = Duration::from_millis(500);
+/// How long to wait for a browser to say where the cursor is. The first time
+/// it is asked, it can take a second.
+const WAKING: Duration = Duration::from_secs(3);
 /// The most characters a correction may delete. What is further back stays.
 const REACH: usize = 60;
 
@@ -62,6 +65,7 @@ pub struct Typed {
     /// For the log.
     corrections: usize,
     moves: usize,
+    began: Instant,
 }
 
 /// How often the user has pressed a key or clicked, and which app is active.
@@ -93,6 +97,7 @@ impl Typed {
             checked: false,
             corrections: 0,
             moves: 0,
+            began: Instant::now(),
         }
     }
 
@@ -102,12 +107,17 @@ impl Typed {
         if self.paused || self.is_touched() {
             return true;
         }
-        if system::is_text_box() == Some(false) {
-            // The words wait on the pill until the cursor is in a text box.
-            if !self.words.is_empty() {
-                self.leave();
+        match system::is_text_box() {
+            Some(false) => {
+                // The words wait on the pill until the cursor is in a text box.
+                if !self.words.is_empty() {
+                    self.leave();
+                }
+                return false;
             }
-            return false;
+            // A page without a text box would take the keys as shortcuts.
+            None if system::is_browser() && self.began.elapsed() < WAKING => return true,
+            _ => {}
         }
         let since = self.since(words);
         let new = revise(&self.words[self.fixed..], since);
@@ -265,7 +275,7 @@ impl Typed {
     /// Whether the cursor stands right after another word.
     fn needs_space(&self) -> bool {
         match system::before_cursor(1) {
-            Some(before) => {
+            Some((before, _)) => {
                 before.ends_with(|c: char| !c.is_whitespace() && !"([{\"“‘".contains(c))
             }
             // Two spaces are easier to live with than two words in one.
@@ -278,7 +288,9 @@ impl Typed {
     fn is_in_place(&mut self, text: &str) -> bool {
         let before = system::before_cursor(text.encode_utf16().count());
         // Web pages can show a space as one that doesn't break lines.
-        let same = before.map(|before| before.replace('\u{a0}', " ") == text);
+        // Deleting would remove what the user selected.
+        let same =
+            before.map(|(before, selected)| !selected && before.replace('\u{a0}', " ") == text);
         self.checked |= same == Some(true) && !text.is_empty();
         same != Some(false) || !self.checked
     }
@@ -305,7 +317,7 @@ impl Typed {
 /// where the app tells, or else by the last word typed.
 fn starts_sentence(before: &Option<Word>) -> bool {
     match system::before_cursor(2) {
-        Some(text) => {
+        Some((text, _)) => {
             let text = text.trim_end_matches([' ', '\u{a0}']);
             text.is_empty() || text.ends_with(['.', '?', '!', '\n'])
         }
@@ -544,6 +556,36 @@ mod mac {
         }
     }
 
+    /// Whether the active app is a web browser, which says where the cursor is
+    /// once it has woken up to being asked.
+    pub fn is_browser() -> bool {
+        const BROWSERS: [&str; 8] = [
+            "com.apple.Safari",
+            "com.google.Chrome",
+            "com.brave.Browser",
+            "com.microsoft.edgemac",
+            "company.thebrowser.",
+            "com.vivaldi.Vivaldi",
+            "com.operasoftware.Opera",
+            "org.chromium.Chromium",
+        ];
+        let Some(pid) = active_app() else {
+            return false;
+        };
+        // SAFETY: a class method that may return an app, and its identifier.
+        unsafe {
+            let app: Option<Retained<AnyObject>> = msg_send![
+                class!(NSRunningApplication),
+                runningApplicationWithProcessIdentifier: pid
+            ];
+            let Some(app) = app else {
+                return false;
+            };
+            let id: Option<Retained<NSString>> = msg_send![&*app, bundleIdentifier];
+            id.is_some_and(|id| BROWSERS.iter().any(|b| id.to_string().starts_with(b)))
+        }
+    }
+
     /// Whether the cursor is somewhere that takes text. Browsers send the keys
     /// to the page when it isn't, where they could set off its shortcuts.
     pub fn is_text_box() -> Option<bool> {
@@ -570,8 +612,9 @@ mod mac {
         }
     }
 
-    /// So many UTF-16 units before the cursor, if the active app tells.
-    pub fn before_cursor(length: usize) -> Option<String> {
+    /// Up to so many UTF-16 units before the cursor, or before what is
+    /// selected, and whether anything is, if the active app tells.
+    pub fn before_cursor(length: usize) -> Option<(String, bool)> {
         let field = focused()?;
         // SAFETY: every element and value below is used as what its maker says
         // it is, and what a "create" or "copy" function returns is released.
@@ -581,8 +624,10 @@ mod mac {
             if AXValueGetValue(&selected, RANGE, (&raw mut range).cast()) == 0 {
                 return None;
             }
-            if range.length > 0 || range.location < length {
-                return Some(String::new());
+            let selected = range.length > 0;
+            let length = length.min(range.location);
+            if length == 0 {
+                return Some((String::new(), selected));
             }
             let wanted = NSRange::new(range.location - length, length);
             let wanted = Retained::from_raw(AXValueCreate(RANGE, (&raw const wanted).cast()))?;
@@ -594,7 +639,7 @@ mod mac {
                 &mut text,
             );
             let text = Retained::from_raw(text)?.downcast::<NSString>().ok()?;
-            Some(text.to_string())
+            Some((text.to_string(), selected))
         }
     }
 }
@@ -624,12 +669,16 @@ mod windows {
         None
     }
 
-    pub fn before_cursor(_: usize) -> Option<String> {
+    pub fn before_cursor(_: usize) -> Option<(String, bool)> {
         None
     }
 
     pub fn is_text_box() -> Option<bool> {
         None
+    }
+
+    pub fn is_browser() -> bool {
+        false
     }
 
     pub fn edit(delete: usize, text: &str, held: Modifiers) -> Result<()> {
@@ -667,8 +716,10 @@ mod fake {
         pub held: bool,
         /// Whether the app tells what is before the cursor.
         pub tells: bool,
-        /// Whether nothing that takes text has the cursor.
+        /// Whether nothing that takes text has the cursor, and whether the user
+        /// selected something.
         pub nowhere: bool,
+        pub selected: bool,
         /// The most characters deleted at once.
         pub most: usize,
     }
@@ -695,11 +746,16 @@ mod fake {
         DESK.with_borrow(|desk| Some(!desk.nowhere))
     }
 
-    pub fn before_cursor(length: usize) -> Option<String> {
+    pub fn is_browser() -> bool {
+        false
+    }
+
+    pub fn before_cursor(length: usize) -> Option<(String, bool)> {
         DESK.with_borrow(|desk| {
             let units: Vec<u16> = desk.before.encode_utf16().collect();
             let from = units.len().saturating_sub(length);
-            desk.tells.then(|| String::from_utf16_lossy(&units[from..]))
+            let text = String::from_utf16_lossy(&units[from..]);
+            desk.tells.then_some((text, desk.selected))
         })
     }
 
@@ -815,6 +871,7 @@ mod tests {
             ("|", "For the notes|"),
         ] {
             user(there);
+            DESK.with_borrow_mut(|desk| desk.selected = there.starts_with("Dear"));
             let mut typed_now = Typed::new();
             typed_now.follow(&said("for the notes", 0));
             assert_eq!(text(), typed, "after {there:?}");
